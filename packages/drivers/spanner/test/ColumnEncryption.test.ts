@@ -1,6 +1,8 @@
 import {
   Db,
   Table,
+  TableWatcher,
+  TableWatcherMap,
   setDbEncryptionConfig,
   InMemoryMasterKeyProvider,
   DataKeyStore,
@@ -67,6 +69,42 @@ const rawColumn = async (tableName: string, id: string, columnName: string): Pro
   }));
   return rows[0]?.[columnName];
 };
+
+/** The runner's map of table watchers, reached through a Db's own runner. */
+type DbInternals = { tableWatcherRunner: { constructor: { tableWatcherMap: TableWatcherMap } } };
+
+/**
+ * Keeps the notes named in `keep` out of a delete, the way a before-delete hook does it: out of
+ * the delete's statement and out of its list of rows.
+ */
+class KeepingWatcher implements TableWatcher<EncNote> {
+  constructor(private keep: string[]) {}
+
+  name(): string {
+    return 'KeepingWatcher';
+  }
+
+  table(): Table<EncNote> {
+    return noteTable;
+  }
+
+  async beforeDelete<T extends EncNote>(
+    recordsToDelete: T[],
+    _initialQb: QueryBuilder<T>,
+    deleteQb: QueryBuilder<T>
+  ): Promise<void> {
+    const kept = recordsToDelete.map((row) => row.id).filter((id) => this.keep.includes(id));
+    if (kept.length === 0) {
+      return;
+    }
+    deleteQb.condition({ field: 'id', operator: 'NOT IN', value: kept as T[keyof T][] });
+    for (let i = recordsToDelete.length - 1; i >= 0; i--) {
+      if (kept.includes(recordsToDelete[i].id)) {
+        recordsToDelete.splice(i, 1);
+      }
+    }
+  }
+}
 
 describe('Column encryption: the transparent seam', () => {
   const dropTable = getDropTestTable(spannerDriver);
@@ -248,5 +286,79 @@ describe('Column encryption: the transparent seam', () => {
     expect(result.title).toBe('txn title');
     expect(result.body).toBe('txn body');
     await db.delete(noteTable, { id: result.id });
+  });
+
+  /**
+   * A delete hands the search-token step the rows as the table's before-delete watchers left
+   * them. So a row a watcher keeps out of a delete keeps its search-token rows and is still found
+   * by a contains search, and the row that was not kept loses its own. Handed the rows read before
+   * the watchers were asked, the step removed the kept row's token rows too: the row stood and no
+   * search found it.
+   */
+  test('a row a before-delete watcher keeps out of a delete keeps its search-token rows and is still found by a contains search', async () => {
+    const { EncryptedColumns } = await import('@proteinjs/db');
+    const tokenTable = new EncryptedColumns().tokenTableFor(noteTable)!;
+    const tokenRowsOf = async (noteId: string): Promise<number> => {
+      const counted = await spannerDriver.runQuery(() => ({
+        sql: `SELECT COUNT(*) as tokenCount FROM \`${tokenTable.name}\` WHERE \`record_id\` = '${noteId}'`,
+      }));
+      return Number((counted[0] as any).tokenCount);
+    };
+    const titlesFoundBy = async (word: string) => {
+      const search = new QueryBuilder<EncNote>(noteTable.name).condition({
+        field: 'title',
+        operator: 'LIKE',
+        value: `%${word}%`,
+      });
+      return (await db.query(noteTable, search)).map((row) => row.title);
+    };
+
+    const kept = await db.insert(noteTable, { scope: OWNER_A, title: 'heron ledger kept', label: 'k' });
+    const removed = await db.insert(noteTable, { scope: OWNER_A, title: 'osprey ledger removed', label: 'r' });
+    const bothNotes = () =>
+      new QueryBuilder<EncNote>(noteTable.name).condition({
+        field: 'id',
+        operator: 'IN',
+        value: [kept.id, removed.id],
+      });
+    const tokenRowsOfTheKeptRowBefore = await tokenRowsOf(kept.id);
+    expect(tokenRowsOfTheKeptRowBefore).toBeGreaterThan(0);
+    expect(await tokenRowsOf(removed.id)).toBeGreaterThan(0);
+
+    // A keeping watcher stands on the note table for this case alone: its entry is seated in the
+    // runner's map by hand and the standing entry is put back at the end.
+    const watcherMap = (db as unknown as DbInternals).tableWatcherRunner.constructor.tableWatcherMap;
+    const standingEntry = watcherMap[noteTable.name];
+    watcherMap[noteTable.name] = {
+      beforeInsert: [],
+      afterInsert: [],
+      beforeUpdate: [],
+      afterUpdate: [],
+      beforeDelete: [new KeepingWatcher([kept.id])],
+      afterDelete: [],
+      afterDeleteDurable: [],
+    };
+
+    try {
+      expect(await db.delete(noteTable, bothNotes())).toBe(1);
+
+      expect({
+        tokenRowsOfTheKeptRow: await tokenRowsOf(kept.id),
+        tokenRowsOfTheRemovedRow: await tokenRowsOf(removed.id),
+        foundByAWordBothTitlesHold: await titlesFoundBy('ledger'),
+      }).toEqual({
+        tokenRowsOfTheKeptRow: tokenRowsOfTheKeptRowBefore,
+        tokenRowsOfTheRemovedRow: 0,
+        foundByAWordBothTitlesHold: ['heron ledger kept'],
+      });
+    } finally {
+      if (standingEntry) {
+        watcherMap[noteTable.name] = standingEntry;
+      } else {
+        delete watcherMap[noteTable.name];
+      }
+      // With no watcher keeping it, the kept note goes, and its token rows with it.
+      await db.delete(noteTable, bothNotes());
+    }
   });
 });
