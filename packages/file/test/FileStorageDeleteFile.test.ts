@@ -71,6 +71,12 @@ class StandInFileWatcher implements TableWatcher<File> {
   }
 }
 
+/** What a case reaches of the library's watcher beyond its hooks, through a typed cast on the suite's instance. */
+type FileStorageTableWatcherInternals = { derivedFilesPerDelete: number };
+
+/** What is left of a file: whether its row stands and whether its bytes are stored. */
+type LeftOfAFile = { row: boolean; bytes: boolean };
+
 const testEnv = new FileTestEnvironment();
 const standInWatcher = new StandInFileWatcher();
 let owner: User;
@@ -113,15 +119,67 @@ describe('FileStorage.deleteFile', () => {
     );
 
   /**
-   * Runs `act` with the byte step that follows a durable delete left out, as a process that stops
-   * between a row's delete and that step.
+   * Runs `act` with the step that follows a durable delete left out, the delete of the rows'
+   * derived files and of their stored bytes both, as a process that stops between a row's delete
+   * and that step.
    */
-  const stoppedBeforeTheByteStep = async (act: () => Promise<unknown>) => {
-    const byteStep = jest.spyOn(testEnv.fileStorageTableWatcher, 'afterDeleteDurable').mockResolvedValue(undefined);
+  const stoppedBeforeTheDurableStep = async (act: () => Promise<unknown>) => {
+    const durableStep = jest.spyOn(testEnv.fileStorageTableWatcher, 'afterDeleteDurable').mockResolvedValue(undefined);
     try {
       await act();
     } finally {
-      byteStep.mockRestore();
+      durableStep.mockRestore();
+    }
+  };
+
+  /** `file` as the row of another file names it in a column for a derived file. */
+  const naming = (file: File) => new Reference<File>(tables.File.name, file.id);
+
+  /** Stores a file of the acting user's whose row names the derived files given. */
+  const storedFile = (name: string, derivedFiles: Partial<Pick<File, 'preview' | 'stage' | 'copyForOthers'>> = {}) =>
+    new FileStorage().createFile(
+      { name, type: 'image/png', size: name.length, ...derivedFiles } as Omit<File, keyof ScopedRecord>,
+      name
+    );
+
+  /** Stores a file that names a preview, a stage variant and a copy for others, each a stored file of its own. */
+  const storedFileWithDerivedFiles = async (name: string) => {
+    const derivedFiles = [
+      await storedFile(`${name}.preview`),
+      await storedFile(`${name}.stage`),
+      await storedFile(`${name}.copy`),
+    ];
+    const [preview, stage, copyForOthers] = derivedFiles.map(naming);
+    return { file: await storedFile(name, { preview, stage, copyForOthers }), derivedFiles };
+  };
+
+  const WHOLE: LeftOfAFile = { row: true, bytes: true };
+  const GONE: LeftOfAFile = { row: false, bytes: false };
+  const leftOf = async (file: File): Promise<LeftOfAFile> => ({
+    row: !!(await getDbAsSystem().get(tables.File, { id: file.id })),
+    bytes: driver.store.has(file.id),
+  });
+  /** What is left of each of these files, read one after another. */
+  const leftOfEach = async (files: File[]): Promise<LeftOfAFile[]> => {
+    const left: LeftOfAFile[] = [];
+    for (const file of files) {
+      left.push(await leftOf(file));
+    }
+    return left;
+  };
+
+  /**
+   * Runs `act` with the library's watcher deleting derived files one to a piece, so that two
+   * derived files of one delete are two pieces.
+   */
+  const inPiecesOfOne = async (act: () => Promise<unknown>) => {
+    const watcher = testEnv.fileStorageTableWatcher as unknown as FileStorageTableWatcherInternals;
+    const piece = watcher.derivedFilesPerDelete;
+    watcher.derivedFilesPerDelete = 1;
+    try {
+      await act();
+    } finally {
+      watcher.derivedFilesPerDelete = piece;
     }
   };
 
@@ -151,42 +209,38 @@ describe('FileStorage.deleteFile', () => {
     expect(driver.store.has(file.id)).toBe(false);
   });
 
-  it('deletes the preview file bytes through the reference cascade', async () => {
-    const fileStorage = new FileStorage();
-    const preview = await fileStorage.createFile({ name: 'c.gif.preview', type: 'image/png', size: 4 } as File, 'PREV');
-    const file = await fileStorage.createFile(
-      {
-        name: 'c.gif',
-        type: 'image/gif',
-        size: 4,
-        preview: new Reference<File>(tables.File.name, preview.id),
-      } as Omit<File, keyof ScopedRecord>,
-      'MAIN'
-    );
+  it('deletes the derived files a file names, and a derived file of one of them, when they are more than one piece', async () => {
+    // Two derived files of the file, a preview and a stage variant, and one of the preview's own: its copy for others.
+    const copyOfThePreview = await storedFile('c.gif.preview.copy');
+    const preview = await storedFile('c.gif.preview', { copyForOthers: naming(copyOfThePreview) });
+    const stage = await storedFile('c.gif.stage');
+    const file = await storedFile('c.gif', { preview: naming(preview), stage: naming(stage) });
 
-    await fileStorage.deleteFile(file.id);
+    await inPiecesOfOne(() => new FileStorage().deleteFile(file.id));
 
-    expect(await getDbAsSystem().get(tables.File, { id: file.id })).toBeUndefined();
-    expect(await getDbAsSystem().get(tables.File, { id: preview.id })).toBeUndefined();
-    expect(driver.store.has(file.id)).toBe(false);
-    expect(driver.store.has(preview.id)).toBe(false);
+    expect(await leftOf(file)).toEqual(GONE);
+    expect(await leftOf(preview)).toEqual(GONE);
+    expect(await leftOf(stage)).toEqual(GONE);
+    expect(await leftOf(copyOfThePreview)).toEqual(GONE);
   });
 
-  it('keeps the stored bytes when another watcher refuses the delete', async () => {
-    const fileStorage = new FileStorage();
-    const file = await fileStorage.createFile({ name: 'f.txt', type: 'text/plain', size: 4 } as File, 'kept');
+  it('keeps the stored bytes and the derived files of a file whose delete another watcher refuses', async () => {
+    const { file, derivedFiles } = await storedFileWithDerivedFiles('f.jpg');
 
-    standInWatcher.beforeTheStatement = async () => {
-      throw new Error('This file is kept');
+    // Refused by the file's own id, as a watcher that holds the file and none of its derived files.
+    standInWatcher.beforeTheStatement = async (recordsToDelete) => {
+      if (recordsToDelete.some((row) => row.id === file.id)) {
+        throw new Error('This file is kept');
+      }
     };
     try {
-      await expect(fileStorage.deleteFile(file.id)).rejects.toThrow('This file is kept');
+      await expect(new FileStorage().deleteFile(file.id)).rejects.toThrow('This file is kept');
     } finally {
       standInWatcher.beforeTheStatement = undefined;
     }
 
-    expect(await getDbAsSystem().get(tables.File, { id: file.id })).toBeDefined();
-    expect(driver.store.has(file.id)).toBe(true);
+    expect(await leftOf(file)).toEqual(WHOLE);
+    expect(await leftOfEach(derivedFiles)).toEqual([WHOLE, WHOLE, WHOLE]);
   });
 
   it('keeps the stored bytes when the transaction the delete ran in fails', async () => {
@@ -204,19 +258,21 @@ describe('FileStorage.deleteFile', () => {
     expect(driver.store.has(file.id)).toBe(true);
   });
 
-  it('deletes the stored bytes of a file deleted in a transaction when it commits, and not before', async () => {
-    const fileStorage = new FileStorage();
-    const file = await fileStorage.createFile({ name: 'h.txt', type: 'text/plain', size: 4 } as File, 'gone');
+  it('deletes the stored bytes and the derived files of a file deleted in a transaction when it commits, and not before', async () => {
+    const { file, derivedFiles } = await storedFileWithDerivedFiles('h.jpg');
 
     let storedBeforeTheCommit: boolean | undefined;
+    let derivedFilesBeforeTheCommit: LeftOfAFile[] = [];
     await getScopedDb().runTransaction(async () => {
-      await fileStorage.deleteFile(file.id);
+      await new FileStorage().deleteFile(file.id);
       storedBeforeTheCommit = driver.store.has(file.id);
+      derivedFilesBeforeTheCommit = await leftOfEach(derivedFiles);
     });
 
     expect(storedBeforeTheCommit).toBe(true);
-    expect(await getDbAsSystem().get(tables.File, { id: file.id })).toBeUndefined();
-    expect(driver.store.has(file.id)).toBe(false);
+    expect(derivedFilesBeforeTheCommit).toEqual([WHOLE, WHOLE, WHOLE]);
+    expect(await leftOf(file)).toEqual(GONE);
+    expect(await leftOfEach(derivedFiles)).toEqual([GONE, GONE, GONE]);
   });
 
   it('leaves a byte delete that failed to the sweep, which finishes it', async () => {
@@ -272,6 +328,59 @@ describe('FileStorage.deleteFile', () => {
     expect(await owedFor(otherFileId)).toHaveLength(0);
   });
 
+  it('deletes a file whose preview cannot be deleted, with its bytes and its other derived file, and logs the preview once, by id and without the words of the refusal', async () => {
+    const preview = await storedFile('o.jpg.preview');
+    const stage = await storedFile('o.jpg.stage');
+    const file = await storedFile('o.jpg', { preview: naming(preview), stage: naming(stage) });
+
+    // Refused by the preview's id, as a watcher that holds the preview and not the file that names it.
+    standInWatcher.beforeTheStatement = async (recordsToDelete) => {
+      if (recordsToDelete.some((row) => row.id === preview.id)) {
+        throw new Error('This preview is kept');
+      }
+    };
+    const errorLines = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    let errorLinesNamingThePreview = 0;
+    let errorLinesWithTheWordsOfTheRefusal = 0;
+    try {
+      // One derived file to a piece: the preview's piece is refused, and the stage variant's piece comes after it.
+      await inPiecesOfOne(() => expect(new FileStorage().deleteFile(file.id)).resolves.toBeUndefined());
+      const lines = errorLines.mock.calls.map((line) => line.join(' '));
+      errorLinesNamingThePreview = lines.filter((line) => line.includes(preview.id)).length;
+      errorLinesWithTheWordsOfTheRefusal = lines.filter((line) => line.includes('This preview is kept')).length;
+    } finally {
+      errorLines.mockRestore();
+      standInWatcher.beforeTheStatement = undefined;
+    }
+
+    expect(await leftOf(file)).toEqual(GONE);
+    expect(await leftOf(preview)).toEqual(WHOLE);
+    expect(await leftOf(stage)).toEqual(GONE);
+    expect(errorLinesNamingThePreview).toBe(1);
+    expect(errorLinesWithTheWordsOfTheRefusal).toBe(0);
+  });
+
+  it("deletes a derived file with the reach of the delete that removed its file: a user's own delete leaves another user's file, and a delete made as the system needs no user", async () => {
+    // A user's own delete: the file names, as its preview, a file that is another user's.
+    const anotherUser = await testEnv.createUser({ name: 'Another user', email: 'another-user@test.local' });
+    const theirs = await actingAs(anotherUser, () => storedFile('p.jpg'));
+    const mine = await storedFile('q.jpg', { preview: naming(theirs) });
+
+    await new FileStorage().deleteFile(mine.id);
+
+    expect(await leftOf(mine)).toEqual(GONE);
+    expect(await leftOf(theirs)).toEqual(WHOLE);
+
+    // A delete made as the system, with no user in context: the file's preview goes with it.
+    const preview = await storedFile('r.jpg.preview');
+    const file = await storedFile('r.jpg', { preview: naming(preview) });
+
+    await testEnv.asNobody(() => getDbAsSystem().delete(tables.File, { id: file.id }));
+
+    expect(await leftOf(file)).toEqual(GONE);
+    expect(await leftOf(preview)).toEqual(GONE);
+  });
+
   it('keeps the stored bytes of a file another watcher keeps out of a delete, when the sweep reads what that delete owed', async () => {
     const fileStorage = new FileStorage();
     const file = await fileStorage.createFile({ name: 'l.txt', type: 'text/plain', size: 4 } as File, 'kept');
@@ -303,7 +412,7 @@ describe('FileStorage.deleteFile', () => {
       await sweepAfter(1);
     };
     try {
-      await stoppedBeforeTheByteStep(() => fileStorage.deleteFile(file.id));
+      await stoppedBeforeTheDurableStep(() => fileStorage.deleteFile(file.id));
     } finally {
       standInWatcher.beforeTheStatement = undefined;
     }
@@ -321,7 +430,7 @@ describe('FileStorage.deleteFile', () => {
     const file = await actingAs(user, async () => {
       const fileStorage = new FileStorage();
       const theirs = await fileStorage.createFile({ name: 'n.txt', type: 'text/plain', size: 4 } as File, 'gone');
-      await stoppedBeforeTheByteStep(() => fileStorage.deleteFile(theirs.id));
+      await stoppedBeforeTheDurableStep(() => fileStorage.deleteFile(theirs.id));
       return theirs;
     });
 

@@ -277,8 +277,9 @@ export class FileStorage implements FileStorageService {
    * share recipient who can read the bytes still cannot write them.
    *
    * New bytes make every derived File stale — the copy others were served, the preview, the
-   * stage variant: each is dropped here — the row forgets it, then its row (and, through the
-   * delete watcher, its bytes) goes — and the next read that wants one makes a fresh one.
+   * stage variant: each is dropped here — the row forgets it, then its row goes (and, through the
+   * delete watcher, its bytes and any derived File of its own) — and the next read that wants one
+   * makes a fresh one.
    * @param fileId - The `id` of the file.
    * @param data - The new data string to replace the existing data.
    * @throws When the file row does not exist or is not writable by the caller — the same named
@@ -310,12 +311,15 @@ export class FileStorage implements FileStorageService {
   }
 
   /**
-   * Deletes a file and its data.
-   * The file data is deleted by the `FileStorageTableWatcher` once the row's delete is durable —
-   * the watcher is told of every file-row delete path (this one, reference cascades, system
-   * sweeps), so the bytes go with the row no matter where the delete originates, and stay with a
-   * row whose delete is refused or rolled back. Bytes the store refuses to delete then, or that a
-   * stopped process left, are written down as owed and deleted later by a sweep (`OwedByteDeletes`).
+   * Deletes a file, the derived Files its row names and its data.
+   * The derived Files (`FileTable.derivedFileColumns`) and the file data are deleted by the
+   * `FileStorageTableWatcher` once the row's delete is durable — the watcher is told of every
+   * file-row delete path (this one, a cascade from a table that references a file, system
+   * sweeps), so both go with the row no matter where the delete originates, and stay with a row
+   * whose delete is refused or rolled back. Inside a transaction the derived Files' rows are
+   * therefore still there until it commits. Bytes the store refuses to delete then, or that a
+   * stopped process left, are written down as owed and deleted later by a sweep
+   * (`OwedByteDeletes`); a derived File whose delete fails then is logged by id and stays stored.
    * @param fileId - The `id` of the file to delete.
    */
   async deleteFile(fileId: string): Promise<void> {
@@ -511,12 +515,11 @@ export class FileStorage implements FileStorageService {
 
   /**
    * The row forgets each derived File first (nothing serves a copy or a variant the row no longer
-   * names), then their rows go — the bytes with them, through the delete watcher: the copy for
-   * others and every variant kind, one rule.
+   * names), then their rows go — the bytes with them, through the delete watcher: every column
+   * the table lists as naming a derived File (`FileTable.derivedFileColumns`), one rule.
    */
   private async dropDerivedFiles(file: File): Promise<void> {
-    const seats: Array<'copyForOthers' | FileVariantKind> = ['copyForOthers', ...FILE_VARIANT_KINDS];
-    const stale = seats.filter((seat) => !!file[seat]?._id);
+    const stale = FileTable.derivedFileColumns.filter((seat) => !!file[seat]?._id);
     if (stale.length === 0) {
       return;
     }
