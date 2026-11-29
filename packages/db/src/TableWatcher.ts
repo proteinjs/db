@@ -87,6 +87,20 @@ export interface TableWatcher<R extends Record = Record> extends Loadable {
   afterInsert?<T extends R>(record: T, db?: Db): Promise<void>;
   beforeUpdate?<T extends R>(record: Partial<T>, qb: QueryBuilder<T>, db?: Db): Promise<Partial<T>>;
   afterUpdate?<T extends R>(recordUpdateCount: number, record: Partial<T>, qb: QueryBuilder<T>, db?: Db): Promise<void>;
+  /**
+   * Asked before a delete removes anything: `recordsToDelete` are the rows the delete read. After
+   * the table's watchers the delete runs, in this order, the rows' column cascades, the rows' own
+   * statement, the cascades from the tables that reference the rows and the removal of the rows'
+   * search-token rows; the `afterDelete` watchers are asked last.
+   *
+   * A watcher may refuse the delete by throwing: the delete stops there, having removed nothing.
+   * Or it may keep rows out of the delete: it narrows `deleteQb` and takes the rows out of
+   * `recordsToDelete`. The statement follows `deleteQb` and every other step follows that list as
+   * the watchers left it, so a row kept out of a delete keeps everything that would have gone
+   * with it: the records its columns cascade to, the rows that cascade from it and its
+   * search-token rows. Both are needed: a row left in the list loses those although the statement
+   * spared it, and a row left in the statement is deleted without them.
+   */
   beforeDelete?<T extends R>(
     recordsToDelete: T[],
     initialQb: QueryBuilder<T>,

@@ -589,8 +589,14 @@ export class Db<R extends Record = Record> implements DbService<R> {
     deleteQb.condition({ field: 'id', operator: 'IN', value: recordsToDeleteIds as T[keyof T][] });
     const generateDelete = (config: DbDriverDmlStatementConfig) =>
       new StatementFactory<T>().delete(table.name, deleteQb, this.statementConfigFactory.getStatementConfig(config));
-    await this.runColumnBeforeDeletes(table, recordsToDelete);
+    // The table's before-delete watchers are asked first, before anything of the rows is deleted
+    // (`TableWatcher.beforeDelete`): one may refuse the delete, or keep rows out of it by narrowing
+    // `deleteQb` and taking them out of `recordsToDelete`. The statement follows `deleteQb` and
+    // every other step below follows that list as the watchers left it, so a row a watcher kept
+    // keeps everything that would have gone with it: the records its columns cascade to, the rows
+    // that cascade from it and its search-token rows.
     await this.tableWatcherRunner.runBeforeDeleteTableWatchers(table, recordsToDelete, qb, deleteQb, this.newHookDb());
+    await this.runColumnBeforeDeletes(table, recordsToDelete);
     const recordDeleteCount = await this.dbDriver.runDml(generateDelete, this.transactionForDriver());
     // The rows' own statement has run: what a watcher is told of as durably deleted
     // (`TableWatcher.afterDeleteDurable`). Asked here, ahead of the cascades, because a throw from
@@ -608,7 +614,9 @@ export class Db<R extends Record = Record> implements DbService<R> {
     }
     await this.runCascadeDeletions(table, recordsToDelete);
     await this.runColumnReverseCascadeDeletions(table, recordsToDelete);
-    await this.deleteEncryptionTokenRows(table, recordsToDeleteIds as string[]);
+    // The ids of the list as the watchers left it, not `recordsToDeleteIds`, which were read before
+    // the watchers were asked: a row a watcher kept keeps its search-token rows.
+    await this.deleteEncryptionTokenRows(table, recordsToDelete.map((record) => record.id) as string[]);
     await this.tableWatcherRunner.runAfterDeleteTableWatchers(
       table,
       recordDeleteCount,
