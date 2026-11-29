@@ -36,11 +36,11 @@ export interface FileStorageDriver {
    * Delete the stored bytes for `fileId`.
    *
    * Contract: idempotent on the goal state — bytes already gone is success. The bytes are deleted
-   * after the file's row is durably deleted and a failed delete is tried again
-   * (`FileStorageTableWatcher`), so a try that follows one which removed the bytes must not fail
-   * on their absence. Every other failure throws loudly. The row is already gone by then: the
-   * throw does not fail the row's delete, and bytes that are still there after the last try are
-   * logged by file id.
+   * after the file's row is durably deleted: the delete asks once, and a sweep that runs on every
+   * server asks again for a file that ask left (`OwedByteDeletes`). So an ask that follows one
+   * which removed the bytes must not fail on their absence. Every other failure throws loudly.
+   * The row is already gone by then: the throw does not fail the row's delete, and the file stays
+   * written down as owed a byte delete until an ask succeeds.
    */
   deleteFile(fileId: string): Promise<void>;
 }

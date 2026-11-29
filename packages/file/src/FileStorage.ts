@@ -52,7 +52,7 @@ export class FileStorage implements FileStorageService {
   /**
    * The `FileStorageDriver` for this process — provided by the `DefaultFileStorageDriverFactory`
    * implementation, defaulting to the `DbFileStorageDriver`. One resolution for every byte
-   * operation (`FileStorage` and `FileStorageTableWatcher`), so bytes always live and die in the
+   * operation (`FileStorage` and `OwedByteDeletes`), so bytes always live and die in the
    * same store.
    */
   static getDriver(): FileStorageDriver {
@@ -314,7 +314,8 @@ export class FileStorage implements FileStorageService {
    * The file data is deleted by the `FileStorageTableWatcher` once the row's delete is durable —
    * the watcher is told of every file-row delete path (this one, reference cascades, system
    * sweeps), so the bytes go with the row no matter where the delete originates, and stay with a
-   * row whose delete is refused or rolled back.
+   * row whose delete is refused or rolled back. Bytes the store refuses to delete then, or that a
+   * stopped process left, are written down as owed and deleted later by a sweep (`OwedByteDeletes`).
    * @param fileId - The `id` of the file to delete.
    */
   async deleteFile(fileId: string): Promise<void> {

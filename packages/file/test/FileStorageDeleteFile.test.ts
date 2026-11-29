@@ -1,11 +1,13 @@
-import { QueryBuilderFactory, Reference, Table, TableWatcher, getDbAsSystem } from '@proteinjs/db';
-import { getScopedDb, getScopedDbAsSystem, ScopedRecord } from '@proteinjs/user';
+import { QueryBuilder, QueryBuilderFactory, Reference, Table, TableWatcher, getDb, getDbAsSystem } from '@proteinjs/db';
+import { getScopedDb, getScopedDbAsSystem, getScopedTables, ScopedRecord, User } from '@proteinjs/user';
+import moment from 'moment';
 import { File, FileTable } from '../src/tables/FileTable';
 import { tables } from '../src/tables/tables';
 import { FileStorage } from '../src/FileStorage';
 import { FileStorageDriver } from '../src/FileStorageDriver';
 import { FileStorageError } from '../src/FileStorageError';
 import { DbFileStorageDriver } from '../src/DbFileStorageDriver';
+import { OwedByteDeletes } from '../src/OwedByteDeletes';
 import { FileTestEnvironment } from './FileTestEnvironment';
 
 /**
@@ -38,16 +40,19 @@ class TestMemoryFileStorageDriver implements FileStorageDriver {
 
   async deleteFile(fileId: string): Promise<void> {
     if (this.failDelete?.(fileId)) {
-      // The message names no file, so a file id on a log line is one the library put there.
       throw new FileStorageError('unavailable', 'deleteFile failed');
     }
     this.store.delete(fileId);
   }
 }
 
-/** A second watcher of the file table that refuses a delete while it is armed, as an application's own guard would. */
-class RefusingFileWatcher implements TableWatcher<File> {
-  armed = false;
+/**
+ * A second watcher of the file table, listed after the library's own as an application's own guard
+ * is. What a case sets as `beforeTheStatement` runs before a delete's own statement, after the
+ * library's watcher has spoken.
+ */
+class StandInFileWatcher implements TableWatcher<File> {
+  beforeTheStatement?: (recordsToDelete: File[], deleteQb: QueryBuilder<File>) => Promise<void>;
 
   name(): string {
     return this.constructor.name;
@@ -57,22 +62,35 @@ class RefusingFileWatcher implements TableWatcher<File> {
     return new FileTable();
   }
 
-  async beforeDelete(): Promise<void> {
-    if (this.armed) {
-      throw new Error('This file is kept');
-    }
+  async beforeDelete<T extends File>(
+    recordsToDelete: T[],
+    _initialQb: QueryBuilder<T>,
+    deleteQb: QueryBuilder<T>
+  ): Promise<void> {
+    await this.beforeTheStatement?.(recordsToDelete, deleteQb as unknown as QueryBuilder<File>);
   }
 }
 
 const testEnv = new FileTestEnvironment();
-const refusingWatcher = new RefusingFileWatcher();
+const standInWatcher = new StandInFileWatcher();
+let owner: User;
+
+/** Runs `act` as `user`, then acts as the suite's file owner again. */
+const actingAs = async <T>(user: User, act: () => Promise<T>): Promise<T> => {
+  testEnv.actAs(user);
+  try {
+    return await act();
+  } finally {
+    testEnv.actAs(owner);
+  }
+};
 
 beforeAll(async () => {
   await testEnv.beforeAll();
-  // Listed after the library's own watcher, so its refusal comes after anything that watcher does before a delete.
-  testEnv.addTableWatcher(refusingWatcher);
-  const user = await testEnv.createUser({ name: 'File owner', email: 'file-owner@test.local' });
-  testEnv.actAs(user);
+  // Listed after the library's own watcher, so what it does comes after anything that watcher does before a delete.
+  testEnv.addTableWatcher(standInWatcher);
+  owner = await testEnv.createUser({ name: 'File owner', email: 'file-owner@test.local' });
+  testEnv.actAs(owner);
 });
 
 afterAll(async () => {
@@ -81,6 +99,31 @@ afterAll(async () => {
 
 describe('FileStorage.deleteFile', () => {
   const driver = new TestMemoryFileStorageDriver();
+
+  /** The byte deletes that are written down as still owed for a file. */
+  const owedFor = (fileId: string) => getDbAsSystem().query(tables.OwedByteDelete, { file: fileId });
+
+  /**
+   * One round of the sweep, run as a timer runs it, with no user in context, `periods` sweep
+   * periods from now: one period is when a row written just now is first due.
+   */
+  const sweepAfter = (periods: number) =>
+    testEnv.asNobody(() =>
+      new OwedByteDeletes().sweep(moment().add(periods * OwedByteDeletes.SWEEP_PERIOD_MINUTES, 'minutes'))
+    );
+
+  /**
+   * Runs `act` with the byte step that follows a durable delete left out, as a process that stops
+   * between a row's delete and that step.
+   */
+  const stoppedBeforeTheByteStep = async (act: () => Promise<unknown>) => {
+    const byteStep = jest.spyOn(testEnv.fileStorageTableWatcher, 'afterDeleteDurable').mockResolvedValue(undefined);
+    try {
+      await act();
+    } finally {
+      byteStep.mockRestore();
+    }
+  };
 
   beforeAll(() => {
     testEnv.setDriver(driver);
@@ -133,11 +176,13 @@ describe('FileStorage.deleteFile', () => {
     const fileStorage = new FileStorage();
     const file = await fileStorage.createFile({ name: 'f.txt', type: 'text/plain', size: 4 } as File, 'kept');
 
-    refusingWatcher.armed = true;
+    standInWatcher.beforeTheStatement = async () => {
+      throw new Error('This file is kept');
+    };
     try {
       await expect(fileStorage.deleteFile(file.id)).rejects.toThrow('This file is kept');
     } finally {
-      refusingWatcher.armed = false;
+      standInWatcher.beforeTheStatement = undefined;
     }
 
     expect(await getDbAsSystem().get(tables.File, { id: file.id })).toBeDefined();
@@ -174,7 +219,7 @@ describe('FileStorage.deleteFile', () => {
     expect(driver.store.has(file.id)).toBe(false);
   });
 
-  it('tries a byte delete that failed again', async () => {
+  it('leaves a byte delete that failed to the sweep, which finishes it', async () => {
     const fileStorage = new FileStorage();
     const file = await fileStorage.createFile({ name: 'i.txt', type: 'text/plain', size: 4 } as File, 'gone');
 
@@ -184,17 +229,22 @@ describe('FileStorage.deleteFile', () => {
       asks += 1;
       return asks === 1;
     };
+    let storedAfterTheDelete: boolean | undefined;
     try {
       await fileStorage.deleteFile(file.id);
+      storedAfterTheDelete = driver.store.has(file.id);
+      await sweepAfter(1);
     } finally {
       driver.failDelete = undefined;
     }
 
     expect(await getDbAsSystem().get(tables.File, { id: file.id })).toBeUndefined();
+    expect(storedAfterTheDelete).toBe(true);
     expect(driver.store.has(file.id)).toBe(false);
+    expect(await owedFor(file.id)).toHaveLength(0);
   });
 
-  it('logs a byte delete that keeps failing once, by file id, and neither fails the delete nor skips its other files', async () => {
+  it('keeps a file the store refuses owed, and neither fails the delete nor skips its other files', async () => {
     const fileStorage = new FileStorage();
     const one = await fileStorage.createFile({ name: 'j.txt', type: 'text/plain', size: 4 } as File, 'left');
     const other = await fileStorage.createFile({ name: 'k.txt', type: 'text/plain', size: 4 } as File, 'gone');
@@ -202,28 +252,131 @@ describe('FileStorage.deleteFile', () => {
       .getQueryBuilder(tables.File)
       .condition({ field: 'id', operator: 'IN', value: [one.id, other.id] });
 
-    // The first file the store is asked to delete keeps failing; the file after it does not.
-    let stuckFileId = '';
+    // The first file the store is asked to delete is refused; the file after it is not.
+    let refusedFileId = '';
     driver.failDelete = (fileId) => {
-      stuckFileId = stuckFileId || fileId;
-      return fileId === stuckFileId;
+      refusedFileId = refusedFileId || fileId;
+      return fileId === refusedFileId;
     };
-    const errorLines = jest.spyOn(console, 'error').mockImplementation(() => undefined);
-    let errorLinesNamingTheStuckFile = 0;
     try {
       await expect(getScopedDb().delete(tables.File, bothFiles)).resolves.toBe(2);
-      errorLinesNamingTheStuckFile = errorLines.mock.calls.filter((line) =>
-        line.join(' ').includes(stuckFileId)
-      ).length;
     } finally {
-      errorLines.mockRestore();
       driver.failDelete = undefined;
     }
+    const otherFileId = refusedFileId === one.id ? other.id : one.id;
 
     expect(await getDbAsSystem().query(tables.File, bothFiles)).toHaveLength(0);
-    expect(driver.store.has(stuckFileId)).toBe(true);
-    expect(driver.store.has(stuckFileId === one.id ? other.id : one.id)).toBe(false);
-    expect(errorLinesNamingTheStuckFile).toBe(1);
+    expect(driver.store.has(refusedFileId)).toBe(true);
+    expect(await owedFor(refusedFileId)).toHaveLength(1);
+    expect(driver.store.has(otherFileId)).toBe(false);
+    expect(await owedFor(otherFileId)).toHaveLength(0);
+  });
+
+  it('keeps the stored bytes of a file another watcher keeps out of a delete, when the sweep reads what that delete owed', async () => {
+    const fileStorage = new FileStorage();
+    const file = await fileStorage.createFile({ name: 'l.txt', type: 'text/plain', size: 4 } as File, 'kept');
+
+    // The row is taken out of the delete the way a watcher keeps one: out of its statement and out of its list.
+    standInWatcher.beforeTheStatement = async (recordsToDelete, deleteQb) => {
+      deleteQb.condition({ field: 'id', operator: 'NOT IN', value: recordsToDelete.map((row) => row.id) });
+      recordsToDelete.splice(0, recordsToDelete.length);
+    };
+    try {
+      await fileStorage.deleteFile(file.id);
+    } finally {
+      standInWatcher.beforeTheStatement = undefined;
+    }
+    const owedBeforeTheSweep = await owedFor(file.id);
+    await sweepAfter(1);
+
+    expect(owedBeforeTheSweep).toHaveLength(1);
+    expect(await getDbAsSystem().get(tables.File, { id: file.id })).toBeDefined();
+    expect(driver.store.has(file.id)).toBe(true);
+  });
+
+  it('finishes a byte delete whose row the sweep met still standing, once the row is gone', async () => {
+    const fileStorage = new FileStorage();
+    const file = await fileStorage.createFile({ name: 'm.txt', type: 'text/plain', size: 4 } as File, 'gone');
+
+    // A round of the sweep falls between the delete's owed row and its own statement, one period after the row was written.
+    standInWatcher.beforeTheStatement = async () => {
+      await sweepAfter(1);
+    };
+    try {
+      await stoppedBeforeTheByteStep(() => fileStorage.deleteFile(file.id));
+    } finally {
+      standInWatcher.beforeTheStatement = undefined;
+    }
+    const rowAfterTheDelete = await getDbAsSystem().get(tables.File, { id: file.id });
+    const storedAfterTheDelete = driver.store.has(file.id);
+    await sweepAfter(2);
+
+    expect(rowAfterTheDelete).toBeUndefined();
+    expect(storedAfterTheDelete).toBe(true);
+    expect(driver.store.has(file.id)).toBe(false);
+  });
+
+  it("finishes an owed byte delete after every row in the scope of the file's user is deleted", async () => {
+    const user = await testEnv.createUser({ name: 'Leaving user', email: 'leaving-user@test.local' });
+    const file = await actingAs(user, async () => {
+      const fileStorage = new FileStorage();
+      const theirs = await fileStorage.createFile({ name: 'n.txt', type: 'text/plain', size: 4 } as File, 'gone');
+      await stoppedBeforeTheByteStep(() => fileStorage.deleteFile(theirs.id));
+      return theirs;
+    });
+
+    // Every row of every scoped table that is in the user's scope, deleted as the system: what deleting an account does.
+    for (const table of getScopedTables()) {
+      await getDbAsSystem().delete(table, { scope: user.id });
+    }
+    const owedAfterTheUser = await owedFor(file.id);
+    await sweepAfter(1);
+
+    expect(owedAfterTheUser).toHaveLength(1);
+    expect(driver.store.has(file.id)).toBe(false);
+  });
+
+  it('gives a signed-in user nothing of the owed byte deletes, with the admin role or without it', async () => {
+    const admin = await testEnv.createUser({ name: 'Admin', email: 'file-admin@test.local', roles: ['admin'] });
+    const owed = { file: 'a-file-id', nextAsk: moment() };
+    const ofThatFile = { file: owed.file };
+    const later = { nextAsk: moment() };
+    /** The name of what `act` throws, or nothing when it does not throw. */
+    const refusedBy = (act: () => unknown): string | undefined => {
+      try {
+        act();
+      } catch (error) {
+        return (error as Error).name;
+      }
+      return undefined;
+    };
+
+    for (const user of [owner, admin]) {
+      await actingAs(user, async () => {
+        // Through the library's Db, as the user.
+        const db = getDb();
+        await expect(db.query(tables.OwedByteDelete, ofThatFile)).rejects.toMatchObject({ name: 'TableAuthError' });
+        await expect(db.insert(tables.OwedByteDelete, owed)).rejects.toMatchObject({ name: 'TableAuthError' });
+        await expect(db.update(tables.OwedByteDelete, later, ofThatFile)).rejects.toMatchObject({
+          name: 'TableAuthError',
+        });
+        await expect(db.delete(tables.OwedByteDelete, ofThatFile)).rejects.toMatchObject({ name: 'TableAuthError' });
+
+        // Through its record service: what decides whether a call that names the table is answered at all.
+        const answers = db.serviceMetadata!.auth!.canAccess!;
+        expect(refusedBy(() => answers('query', [tables.OwedByteDelete, ofThatFile]))).toBe('ServiceError');
+        expect(refusedBy(() => answers('insert', [tables.OwedByteDelete, owed]))).toBe('ServiceError');
+        expect(refusedBy(() => answers('update', [tables.OwedByteDelete, later, ofThatFile]))).toBe('ServiceError');
+        expect(refusedBy(() => answers('delete', [tables.OwedByteDelete, ofThatFile]))).toBe('ServiceError');
+      });
+    }
+
+    // The same four, made as the system, go through.
+    const system = getDbAsSystem();
+    const row = await system.insert(tables.OwedByteDelete, owed);
+    expect(await system.query(tables.OwedByteDelete, { id: row.id })).toHaveLength(1);
+    expect(await system.update(tables.OwedByteDelete, later, { id: row.id })).toBe(1);
+    expect(await system.delete(tables.OwedByteDelete, { id: row.id })).toBe(1);
   });
 });
 
