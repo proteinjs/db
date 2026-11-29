@@ -1,4 +1,4 @@
-import { Db, Table, getDbAsSystem } from '@proteinjs/db';
+import { Db, Table, TableWatcher, getDbAsSystem } from '@proteinjs/db';
 import { SpannerDriver } from '@proteinjs/db-driver-spanner';
 import { SpannerEmulatorProvisioner, getDropTestTable } from '@proteinjs/db-driver-spanner/test';
 import { Session, type SessionData, type SessionDataStorage } from '@proteinjs/server-api';
@@ -88,6 +88,14 @@ export class FileTestEnvironment {
   setDriver(driver: FileStorageDriver) {
     this.objectCache()['@proteinjs/db-file/DefaultFileStorageDriverFactory'] = [{ getDriver: () => driver }];
     (FileStorage as unknown as FileStorageInternals).driver = undefined;
+  }
+
+  /**
+   * Add `watcher` to the table watchers the Db runs, after the library's own. Call it before the
+   * suite's first Db operation: the Db reads its tables' watchers once per process.
+   */
+  addTableWatcher(watcher: TableWatcher<any>) {
+    this.objectCache()['@proteinjs/db/TableWatcher'].push(watcher);
   }
 
   /** Insert a user row (as system) and return it. */

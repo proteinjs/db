@@ -311,9 +311,10 @@ export class FileStorage implements FileStorageService {
 
   /**
    * Deletes a file and its data.
-   * The file data is deleted by the `FileStorageTableWatcher` when the row delete runs — the
-   * watcher fires for every file-row delete path (this one, reference cascades, system sweeps),
-   * so the bytes die with the row no matter where the delete originates.
+   * The file data is deleted by the `FileStorageTableWatcher` once the row's delete is durable —
+   * the watcher is told of every file-row delete path (this one, reference cascades, system
+   * sweeps), so the bytes go with the row no matter where the delete originates, and stay with a
+   * row whose delete is refused or rolled back.
    * @param fileId - The `id` of the file to delete.
    */
   async deleteFile(fileId: string): Promise<void> {
@@ -413,8 +414,7 @@ export class FileStorage implements FileStorageService {
       return copy.id;
     });
     if (named !== copy.id) {
-      // Outside the transaction: the row's delete takes the bytes with it (the delete watcher), a
-      // side effect that must not ride a transaction the runner may retry.
+      // The copy that lost goes: its row here, its bytes once that delete is durable (the delete watcher).
       await system.delete(tables.File, { id: copy.id });
     }
     return named;
@@ -502,8 +502,7 @@ export class FileStorage implements FileStorageService {
       return variant.id;
     });
     if (named !== variant.id) {
-      // Outside the transaction: the row's delete takes the bytes with it (the delete watcher), a
-      // side effect that must not ride a transaction the runner may retry.
+      // The variant that lost goes: its row here, its bytes once that delete is durable (the delete watcher).
       await system.delete(tables.File, { id: variant.id });
     }
     return named;
