@@ -3,6 +3,17 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [1.11.11](https://github.com/proteinjs/db/compare/@proteinjs/db-file@1.11.10...@proteinjs/db-file@1.11.11) (2026-11-29)
+
+
+### Bug Fixes
+
+* **db-file:** a file's stored bytes are deleted only after the delete of its row is durable ([4ad149e](https://github.com/proteinjs/db/commit/4ad149eec98416c45cdbd76c180ace2b056ed635))
+
+
+
+
+
 ## [1.11.10](https://github.com/proteinjs/db/compare/@proteinjs/db-file@1.11.9...@proteinjs/db-file@1.11.10) (2026-11-26)
 
 **Note:** Version bump only for package @proteinjs/db-file
