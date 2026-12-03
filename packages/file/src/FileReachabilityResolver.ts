@@ -23,6 +23,14 @@ export interface FileReachabilityResolver extends Loadable {
    * closes file access the same moment it closes content access.
    */
   canReadViaReference(fileId: string): Promise<boolean>;
+  /**
+   * The same question asked of many files at once: of `fileIds`, those the CURRENT session user can
+   * read through a row that references them, by the same grant-filtered reads as
+   * {@link canReadViaReference}. Optional. A resolver whose reads do not depend on the file asked
+   * about answers a whole list from the reads it makes for one file; a resolver that leaves this out
+   * is asked one file at a time.
+   */
+  readableViaReference?(fileIds: string[]): Promise<string[]>;
 }
 
 export const getFileReachabilityResolvers = () =>

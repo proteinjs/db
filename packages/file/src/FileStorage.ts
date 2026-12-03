@@ -1,10 +1,10 @@
-import { Reference, getDbAsSystem } from '@proteinjs/db';
+import { QueryBuilder, QueryBuilderFactory, Reference, getDbAsSystem } from '@proteinjs/db';
 import { ScopedRecord, UserRepo, getScopedDb, getScopedDbAsSystem } from '@proteinjs/user';
 import { File, FileTable } from './tables/FileTable';
 import { tables } from './tables/tables';
 import { FileStorageService, getFileStorageService } from './services/FileStorageService';
 import { FileStorageDriver } from './FileStorageDriver';
-import { getFileReachabilityResolvers } from './FileReachabilityResolver';
+import { FileReachabilityResolver, getFileReachabilityResolvers } from './FileReachabilityResolver';
 import { FileCopyRefused, getFileCopyForOthers } from './FileCopyForOthers';
 import {
   FILE_VARIANT_KINDS,
@@ -41,6 +41,8 @@ export class FileStorage implements FileStorageService {
   private static driver: FileStorageDriver;
   /** The read path's derivations running in this process, by file and kind — see {@link deriveOnce}. */
   private static derivations = new Map<string, Promise<string | undefined>>();
+  /** The most ids one read names: a longer list is read in pieces, so no statement grows with the list it is asked about. */
+  private static readonly IDS_PER_READ = 500;
 
   public serviceMetadata = {
     auth: {
@@ -553,6 +555,142 @@ export class FileStorage implements FileStorageService {
       }
     }
     return carried;
+  }
+
+  /**
+   * The rows, among `fileIds`, that the caller can read: {@link getFile}'s decision made for a
+   * whole list, each of its three checks asked once for the list instead of once for each file.
+   * The caller's own files answer by one scoped read. Of the rest, read as system in one read, a
+   * variant is readable when its original is (this same decision, asked once of every original),
+   * and any other row when a registered {@link FileReachabilityResolver} vouches for it. An id
+   * with no row, and a row nothing lets the caller read, are left out, and the answer does not
+   * tell the two apart. The rows come in the order of `fileIds`, each once.
+   */
+  private async readableAmong(fileIds: string[]): Promise<File[]> {
+    const answers = new Map<string, File | undefined>();
+    await this.answerReadable(fileIds, answers);
+    const readable: File[] = [];
+    for (const fileId of Array.from(new Set(fileIds))) {
+      const row = answers.get(fileId);
+      if (row) {
+        readable.push(row);
+      }
+    }
+    return readable;
+  }
+
+  /**
+   * Works out {@link readableAmong}'s answer for each of `fileIds` that `answers` does not hold
+   * yet: the file's row where the caller can read it, nothing where they cannot. A file is asked
+   * about once in one decision. The original of a variant that is itself in the list is answered
+   * by the list's own reads, and rows that name each other as variants are never asked in a
+   * circle: a file whose answer is still being worked out reads as not readable.
+   */
+  private async answerReadable(fileIds: string[], answers: Map<string, File | undefined>): Promise<void> {
+    const asked = Array.from(new Set(fileIds)).filter((fileId) => !answers.has(fileId));
+    if (asked.length === 0) {
+      return;
+    }
+    asked.forEach((fileId) => answers.set(fileId, undefined));
+
+    for (const own of await this.ownAmong(asked)) {
+      answers.set(own.id, own);
+    }
+    const rows = await this.rowsAsSystem(asked.filter((fileId) => !answers.get(fileId)));
+    for (const vouchedFor of await this.vouchedForAmong(rows.filter((row) => !row.variantOf?._id))) {
+      answers.set(vouchedFor.id, vouchedFor);
+    }
+
+    // A variant is answered by its original alone and is never put to a resolver, as in `getFile`.
+    let variants = rows.filter((row) => !!row.variantOf?._id);
+    await this.answerReadable(
+      variants.map((row) => row.variantOf!._id!),
+      answers
+    );
+    // A variant of a variant of the same list waits for that one's answer: asked until a pass answers none.
+    for (;;) {
+      const readable = variants.filter((row) => !!answers.get(row.variantOf!._id!));
+      if (readable.length === 0) {
+        break;
+      }
+      readable.forEach((row) => answers.set(row.id, row));
+      variants = variants.filter((row) => !answers.get(row.id));
+    }
+  }
+
+  /** The caller's own files among `fileIds`: the scoped read {@link getFile} makes first, asked once for the list. */
+  private async ownAmong(fileIds: string[]): Promise<File[]> {
+    const db = getScopedDb();
+    const own: File[] = [];
+    for (const ids of this.inReads(fileIds)) {
+      own.push(...(await db.query(tables.File, this.filesWhere('id', ids))));
+    }
+    return own;
+  }
+
+  /**
+   * Of `rows`, none of them the caller's own and none a variant, those a registered
+   * {@link FileReachabilityResolver} vouches for: the third check of {@link getFile}, asked once
+   * for the list. Each resolver is asked only about the files no earlier resolver vouched for.
+   */
+  private async vouchedForAmong(rows: File[]): Promise<File[]> {
+    const vouchedFor: File[] = [];
+    let unanswered = rows;
+    for (const resolver of getFileReachabilityResolvers()) {
+      if (unanswered.length === 0) {
+        break;
+      }
+      const answered = new Set(
+        await this.vouchedForBy(
+          resolver,
+          unanswered.map((row) => row.id)
+        )
+      );
+      vouchedFor.push(...unanswered.filter((row) => answered.has(row.id)));
+      unanswered = unanswered.filter((row) => !answered.has(row.id));
+    }
+    return vouchedFor;
+  }
+
+  /** Of `fileIds`, those a resolver vouches for: one ask for the list where the resolver takes one, else one ask for each file. */
+  private async vouchedForBy(resolver: FileReachabilityResolver, fileIds: string[]): Promise<string[]> {
+    if (resolver.readableViaReference) {
+      return await resolver.readableViaReference(fileIds);
+    }
+    const vouchedFor: string[] = [];
+    for (const fileId of fileIds) {
+      if (await resolver.canReadViaReference(fileId)) {
+        vouchedFor.push(fileId);
+      }
+    }
+    return vouchedFor;
+  }
+
+  /** The rows of `fileIds` that exist, whoever's they are, read as system. */
+  private async rowsAsSystem(fileIds: string[]): Promise<File[]> {
+    const system = getDbAsSystem<File>();
+    const rows: File[] = [];
+    for (const ids of this.inReads(fileIds)) {
+      rows.push(...(await system.query(tables.File, this.filesWhere('id', ids))));
+    }
+    return rows;
+  }
+
+  /** A query for the file rows whose `column` holds one of `values`. */
+  private filesWhere(column: 'id', values: string[]): QueryBuilder<File> {
+    return new QueryBuilderFactory()
+      .getQueryBuilder(tables.File)
+      .condition({ field: column, operator: 'IN', value: values });
+  }
+
+  /** `ids`, each once, in the lists one read names: at most {@link IDS_PER_READ} in each. */
+  private inReads(ids: string[]): string[][] {
+    const unique = Array.from(new Set(ids));
+    const reads: string[][] = [];
+    for (let start = 0; start < unique.length; start += FileStorage.IDS_PER_READ) {
+      reads.push(unique.slice(start, start + FileStorage.IDS_PER_READ));
+    }
+    return reads;
   }
 
   /**

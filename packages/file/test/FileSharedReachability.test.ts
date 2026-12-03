@@ -1,6 +1,8 @@
+import { Reference, getDbAsSystem } from '@proteinjs/db';
 import { SourceRepository } from '@proteinjs/reflection';
 import { UserAuth, UserRepo, User } from '@proteinjs/user';
 import { File } from '../src/tables/FileTable';
+import { tables } from '../src/tables/tables';
 import { FileStorage } from '../src/FileStorage';
 import { FileStorageDriver } from '../src/FileStorageDriver';
 import { getFile } from '../src/routes/getFile';
@@ -102,6 +104,8 @@ const testEnv = new FileTestEnvironment();
 type UserAuthInternals = { userRepo?: unknown };
 type SourceRepositoryInternals = { objectCache: Record<string, unknown[]> };
 const objectCache = () => (SourceRepository.get() as unknown as SourceRepositoryInternals).objectCache;
+/** The read decision made for a list, which the library's own callers ask and no door does: reached through a typed cast. */
+type FileStorageInternals = { readableAmong(fileIds: string[]): Promise<File[]> };
 
 let owner: User;
 let recipient: User;
@@ -194,6 +198,68 @@ describe('shared-content reachability — proxy serving', () => {
     testEnv.actAs(owner);
     const response = await invokeRoute(file.id);
     expect(Buffer.compare(response.body as Buffer, rawBytes)).toBe(0);
+  });
+});
+
+describe('the read decision, asked of many files at once', () => {
+  beforeAll(() => {
+    testEnv.setDriver(new ProxyDriver());
+  });
+
+  /** A variant of `original` as the library stores one: a file of the original's user that names its original. */
+  const variantOf = async (original: File): Promise<File> =>
+    await getDbAsSystem().insert(tables.File, {
+      name: `(preview) ${original.name}`,
+      type: original.type,
+      size: 1,
+      variantOf: new Reference<File>(tables.File.name, original.id),
+      scope: original.scope,
+    });
+
+  it('answers for a list exactly the files getFile answers one by one: a file of the caller’s own, a variant of a file they can read and a file a resolver vouches for, and neither a file nothing lets them read, a variant of one, nor an id with no row; a resolver that takes a list is asked once', async () => {
+    const shared = await createOwnerFile('shared.png', 'image/png');
+    const unshared = await createOwnerFile('unshared.png', 'image/png');
+    const variantOfShared = await variantOf(shared);
+    const variantOfUnshared = await variantOf(unshared);
+    reachableFileIds.add(shared.id);
+    testEnv.actAs(recipient);
+    const own = await createOwnerFile('the-callers-own.png', 'image/png');
+    const asked = [own.id, variantOfShared.id, shared.id, unshared.id, variantOfUnshared.id, 'no-such-file'];
+
+    const oneByOne: string[] = [];
+    for (const fileId of asked) {
+      if (await new FileStorage().getFile(fileId)) {
+        oneByOne.push(fileId);
+      }
+    }
+    const readableAmong = async (fileIds: string[]): Promise<string[]> =>
+      (await (new FileStorage() as unknown as FileStorageInternals).readableAmong(fileIds)).map((file) => file.id);
+
+    expect(oneByOne).toEqual([own.id, variantOfShared.id, shared.id]);
+    expect(await readableAmong(asked)).toEqual(oneByOne);
+    // The variant alone: its original is not in the list, and is asked about all the same.
+    expect(await readableAmong([variantOfUnshared.id, variantOfShared.id])).toEqual([variantOfShared.id]);
+
+    // A resolver that takes a list is asked once, about the files that are neither the caller's own nor variants.
+    const listsAsked: string[][] = [];
+    const registered = objectCache()['@proteinjs/db-file/FileReachabilityResolver'];
+    objectCache()['@proteinjs/db-file/FileReachabilityResolver'] = [
+      {
+        canReadViaReference: async () => {
+          throw new Error('A resolver that takes a list was asked about one file');
+        },
+        readableViaReference: async (fileIds: string[]) => {
+          listsAsked.push([...fileIds].sort());
+          return fileIds.filter((fileId) => reachableFileIds.has(fileId));
+        },
+      },
+    ];
+    try {
+      expect(await readableAmong(asked)).toEqual(oneByOne);
+    } finally {
+      objectCache()['@proteinjs/db-file/FileReachabilityResolver'] = registered;
+    }
+    expect(listsAsked).toEqual([[shared.id, unshared.id].sort()]);
   });
 });
 
