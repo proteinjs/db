@@ -14,5 +14,6 @@
     "packages/file/test/GetFileBytesRoute.test.ts",
     "packages/file/test/GetFileRoute.test.ts"
   ],
-  "removes": []
+  "removes": [],
+  "note": "Two rounds on this branch, each proven by cases in suites that stood. The first: the read decision asked of many files at once, and a caller's own copy of another user's file, whose bytes are stored after the write that made it, at the delete of the file it was made from, or by the sweep. The second, after a review: a copy that is given up answers for no file; a copy of a copy whose bytes are still owed is made only while the file it comes from stands; one method says what a row that is the same file carries; and the delete watcher says that a delete's answer waits for the copies still owed from its files."
 }
