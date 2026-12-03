@@ -16,7 +16,25 @@ import {
 import { Loadable, SourceRepository } from '@proteinjs/reflection';
 import { Logger } from '@proteinjs/logger';
 import { ServiceRefusal } from '@proteinjs/service';
+import moment from 'moment';
 import { DbFileStorageDriver } from './DbFileStorageDriver';
+import { FileStorageError } from './FileStorageError';
+import { OwedByteDeletes } from './OwedByteDeletes';
+
+/**
+ * What anyone but a file's owner is served of it: the id of the stored bytes, or, for a file whose
+ * row is gone and that names no stored copy, the bytes themselves.
+ */
+type ServedToOthers = { fileId: string } | { bytes: Buffer };
+
+/** Which try at storing the bytes still owed to a copy this is: each gives a copy up in its own cases (`FileStorage.storeOwedBytes`). */
+type OwedBytesTry =
+  | { by: 'the write that made the copy' }
+  | { by: 'the delete of the file it was made from'; deleted: File }
+  | { by: 'the sweep'; now: moment.Moment };
+
+/** How one try at a copy's owed bytes ended, with the name of what was thrown where something was. */
+type OwedBytesOutcome = { ended: 'stored' | 'still owed' | 'given up' | 'nothing owed'; errorName?: string };
 
 /**
  * A convenience factory function so code using this is portable (can be used in server or browser).
@@ -43,6 +61,15 @@ export class FileStorage implements FileStorageService {
   private static derivations = new Map<string, Promise<string | undefined>>();
   /** The most ids one read names: a longer list is read in pieces, so no statement grows with the list it is asked about. */
   private static readonly IDS_PER_READ = 500;
+  /**
+   * The storing of bytes owed to copies that the writes of this process have started and nothing
+   * waits for ({@link copyForCaller}): each write's copies are stored behind those of the write
+   * before it, one file at a time, so the process holds one file's bytes for this however many
+   * copies are owed.
+   */
+  private static firstStorings: Promise<void> = Promise.resolve();
+  /** The copies whose owed bytes a try of this process is storing now, by the copy's id — see {@link storeOwedBytesOnce}. */
+  private static storingOwedBytes = new Map<string, Promise<OwedBytesOutcome>>();
 
   public serviceMetadata = {
     auth: {
@@ -145,8 +172,10 @@ export class FileStorage implements FileStorageService {
    * ({@link FileTable.renditionColumns}), and is served like any File afterwards — with the same
    * non-owner copy rule.
    * @returns The variant's File row, or `undefined` when the caller cannot read the original, no
-   *          maker is registered, the maker does not apply to this file for this kind, or the
-   *          maker could not make it of these bytes (the consumer then draws the original).
+   *          maker is registered, the maker does not apply to this file for this kind, the
+   *          maker could not make it of these bytes, or the file is a copy whose own bytes are
+   *          still owed and that names no variant of this kind (the consumer then draws the
+   *          original; the copy derives the variant from its own bytes once they are stored).
    */
   async getVariant(fileId: string, kind: FileVariantKind): Promise<File | undefined> {
     const file = await this.getFile(fileId);
@@ -156,6 +185,10 @@ export class FileStorage implements FileStorageService {
     const named = file[kind]?._id;
     if (named) {
       return await getScopedDbAsSystem().get(tables.File, { id: named });
+    }
+    if (file.bytesNextTry) {
+      // No bytes are stored under this copy's own id yet, so there is nothing of its own to derive from.
+      return undefined;
     }
     const maker = getFileVariantMaker();
     if (!maker || !maker.appliesTo(file, kind)) {
@@ -271,6 +304,199 @@ export class FileStorage implements FileStorageService {
   }
 
   /**
+   * A copy of the caller's own of each of `fileIds` that is another user's file and that the
+   * caller can read (server-only; not part of the browser-facing `FileStorageService`). Content
+   * that comes to name another user's file in something of the caller's own asks for one, so that
+   * what the caller holds no longer depends on the other user keeping that file.
+   *
+   * WHOSE COPY. The caller's: the user in the session, read here. The call takes no user, so it
+   * cannot be asked to write in anyone else's name.
+   *
+   * WHICH FILES ARE COPIED, in this order:
+   * 1. A file that is the caller's own is left out. A user's own file is never copied.
+   * 2. A file the caller already holds a copy of is answered with that copy ({@link ownCopiesOf}),
+   *    and nothing is read of the file it was made from. So a file asked for again, also after it
+   *    has been deleted, is answered with the same copy.
+   * 3. For the rest, THE CALLER'S OWN READ DECIDES, and nothing else opens a file to a copy: the
+   *    three checks of {@link getFile}, asked once for the list ({@link readableAmong}). A file
+   *    with no row, and a file the caller cannot read, are left out, with no error and nothing
+   *    that says which of the two it was.
+   * 4. A file that is itself a copy is answered with a copy the caller already holds of the file
+   *    it was made from: the bytes are the same.
+   * 5. Every other file is copied: a new row in the caller's scope with the file's name, type,
+   *    dimensions and duration, its provenance and what its pixels are ({@link carriedFrom}), no
+   *    content hash and no copy for others. The preview and the stage variant that the file's row
+   *    names are copied the same way, each named on the new row as the file's own are named on
+   *    it, WHERE THE CALLER'S OWN READ ANSWERS THEM TOO: the same decision, asked of what the rows
+   *    name. A variant the library made of a file is readable by whoever reads that file, so it is
+   *    copied with it; a file a row merely names as its preview is copied only where the caller
+   *    can read that file. A file of the list that is the preview or the stage variant of another
+   *    file of the list is answered with that file's new one, and is not copied a second time.
+   *
+   * WHICH BYTES. Never the original's: the bytes anyone but the file's owner is served
+   * ({@link servedToOthers}), which is what the caller could read. They are not stored here. A new
+   * row is written with `copiedFrom`, the file its bytes come from, and `bytesNextTry`: its bytes
+   * are owed. Until they are stored every door serves the copy through the file it was made from
+   * ({@link servedFileId}), so the copy can be shown from the moment its row is committed. A copy
+   * of a file whose own bytes are still owed is made from the file that one was made from, so no
+   * file is ever served through two.
+   *
+   * WHEN THE BYTES ARE STORED. Inside a transaction the rows ride it: they commit with whatever
+   * names them, or not at all. Once the write is durable, the storing is started and not waited
+   * for ({@link startStoring}); the delete of a file first stores the bytes of the copies still
+   * owed from it ({@link finishCopiesOwedFrom}); and the sweep stores what both left
+   * ({@link finishCopiesDue}).
+   * @returns For each file that was copied or of which the caller already held a copy, the id of
+   *          the caller's copy, keyed by the file's id. A file that is left out has no entry.
+   */
+  async copyForCaller(fileIds: string[]): Promise<Map<string, string>> {
+    const copies = new Map<string, string>();
+    const caller = new UserRepo().getUser().id;
+    const asked = Array.from(new Set(fileIds.filter((fileId) => typeof fileId === 'string' && !!fileId)));
+    if (!caller || asked.length === 0) {
+      return copies;
+    }
+
+    const own = new Set((await this.ownAmong(asked)).map((file) => file.id));
+    const notOwn = asked.filter((fileId) => !own.has(fileId));
+    (await this.ownCopiesOf(notOwn)).forEach((copyId, fileId) => copies.set(fileId, copyId));
+
+    // ONE decision of what the caller can read, for the files asked about and then for what their rows name.
+    const decided = new Map<string, File | undefined>();
+    const readable = await this.readableAmong(
+      notOwn.filter((fileId) => !copies.has(fileId)),
+      decided
+    );
+    const copiesThemselves = readable.filter((file) => !!file.copiedFrom);
+    const ofWhatTheyWereMadeFrom = await this.ownCopiesOf(copiesThemselves.map((file) => file.copiedFrom!));
+    for (const file of copiesThemselves) {
+      const copyId = ofWhatTheyWereMadeFrom.get(file.copiedFrom!);
+      if (copyId) {
+        copies.set(file.id, copyId);
+      }
+    }
+
+    const made = await this.rowsOfNewCopies(
+      readable.filter((file) => !copies.has(file.id)),
+      caller,
+      decided
+    );
+    if (made.rows.length === 0) {
+      return copies;
+    }
+    made.copyOf.forEach((copyId, fileId) => copies.set(fileId, copyId));
+    const system = getDbAsSystem<File>();
+    await system.insertMany(tables.File, made.rows);
+    const copyIds = made.rows.map((row) => row.id);
+    await system.runAfterCommit(() => this.startStoring(copyIds));
+    return copies;
+  }
+
+  /**
+   * The copies the caller already holds of `fileIds`: the caller's own files that were made from
+   * them ({@link copyForCaller}), read in the caller's own scope by the id of the file each was
+   * made from (server-only; not part of the browser-facing `FileStorageService`). It reads nothing
+   * of the files asked about, makes nothing, and takes no user: the caller is the user in the
+   * session. A copy keeps answering after the file it was made from is deleted, and stops once its
+   * user writes new bytes to it. Where the caller holds more than one copy of a file, the oldest.
+   * @returns The id of the caller's copy, keyed by the id of the file it was made from. A file the
+   *          caller holds no copy of has no entry.
+   */
+  async ownCopiesOf(fileIds: string[]): Promise<Map<string, string>> {
+    const copies = new Map<string, string>();
+    const asked = fileIds.filter((fileId) => typeof fileId === 'string' && !!fileId);
+    if (!new UserRepo().getUser().id || asked.length === 0) {
+      return copies;
+    }
+
+    const db = getScopedDb();
+    for (const ids of this.inReads(asked)) {
+      const made = await db.query(tables.File, this.filesWhere('copiedFrom', ids).sort([{ field: 'created' }]));
+      for (const copy of made) {
+        if (copy.copiedFrom && !copies.has(copy.copiedFrom)) {
+          copies.set(copy.copiedFrom, copy.id);
+        }
+      }
+    }
+    return copies;
+  }
+
+  /**
+   * Stores the bytes of every copy that is still owed them from `deletedFiles`, rows that are
+   * durably deleted and whose bytes and derived Files are still stored (server-only: the step of
+   * `FileStorageTableWatcher` that follows a durable delete calls it first, before anything of the
+   * deleted files goes). The copies are any user's, read as the system in one read by the index on
+   * the file a copy was made from, whatever the size of the table, and stored one at a time.
+   *
+   * The deleted rows are in hand, so what each names is used: its copy for others where it names
+   * one, and where it names none the maker's bytes of the file's own, which then go to the copies
+   * alone. Nothing is made at a delete: only rows that already stand get their bytes.
+   *
+   * A copy this step cannot finish is given up here: after the step the file it was made from has
+   * no row and no bytes, so nothing can store it later.
+   */
+  async finishCopiesOwedFrom(deletedFiles: File[]): Promise<void> {
+    const deleted = new Map(deletedFiles.map((file) => [file.id, file] as [string, File]));
+    const system = getDbAsSystem<File>();
+    const outcomes: OwedBytesOutcome[] = [];
+    for (const ids of this.inReads(Array.from(deleted.keys()))) {
+      const owed = await system.query(
+        tables.File,
+        this.filesWhere('copiedFrom', ids).condition({ field: 'bytesNextTry', operator: 'IS NOT NULL' })
+      );
+      for (const copy of owed) {
+        outcomes.push(
+          await this.storeOwedBytesOnce(copy.id, {
+            by: 'the delete of the file it was made from',
+            deleted: deleted.get(copy.copiedFrom!)!,
+          })
+        );
+      }
+    }
+    this.logOwedBytes('at the delete of the files they were made from', outcomes);
+  }
+
+  /**
+   * One round of the sweep for the copies whose bytes are still owed: every copy whose date is
+   * due is read as the system, by the index on the date, its date is moved on, and then its bytes
+   * are tried, one copy at a time (server-only: `OwedByteDeleteSweep` calls it on its clock, on
+   * every server; an application that runs no startup tasks calls it on a clock of its own).
+   *
+   * A copy's first date is one sweep period after it is made, so a round never tries a copy that
+   * the write that made it is still storing. The dates are moved before anything is tried, as the
+   * sweep of owed byte deletes moves its own: a copy less than a day old is due again one period
+   * later, an older one a day later, and the first process to read a copy takes it out of every
+   * other process's rounds until then.
+   *
+   * WHEN A COPY IS GIVEN UP ({@link storeOwedBytes}): its date is emptied and it has no bytes. In
+   * a run where nothing fails a round reads no row.
+   * @param now The time the dates are read against: the clock's, unless a caller gives another.
+   */
+  async finishCopiesDue(now: moment.Moment = moment()): Promise<void> {
+    const system = getDbAsSystem<File>();
+    const due = await system.query(
+      tables.File,
+      new QueryBuilderFactory()
+        .getQueryBuilder(tables.File)
+        .condition({ field: 'bytesNextTry', operator: '<=', value: now })
+    );
+    if (due.length === 0) {
+      return;
+    }
+
+    const old = due.filter((copy) => this.isADayOld(copy, now));
+    const young = due.filter((copy) => !this.isADayOld(copy, now));
+    await this.moveBytesNextTry(young, now.clone().add(OwedByteDeletes.SWEEP_PERIOD_MINUTES, 'minutes'));
+    await this.moveBytesNextTry(old, now.clone().add(OwedByteDeletes.OLD_AFTER_HOURS, 'hours'));
+
+    const outcomes: OwedBytesOutcome[] = [];
+    for (const copy of due) {
+      outcomes.push(await this.storeOwedBytesOnce(copy.id, { by: 'the sweep', now }));
+    }
+    this.logOwedBytes('by the sweep', outcomes);
+  }
+
+  /**
    * Updates the data chunks associated with a given file.
    *
    * Gated on the caller's SCOPED row read — owner scope is the write grant on ScopedRecords
@@ -282,6 +508,11 @@ export class FileStorage implements FileStorageService {
    * stage variant: each is dropped here — the row forgets it, then its row goes (and, through the
    * delete watcher, its bytes and any derived File of its own) — and the next read that wants one
    * makes a fresh one.
+   *
+   * New bytes make a copy ({@link copyForCaller}) a file of its own: the row forgets what it was
+   * made from, so it no longer answers as its user's copy of that file, and it is owed no bytes any
+   * more, so nothing later stores that file's bytes over the new ones. A copy whose bytes were
+   * still owed has none stored under its own id, and the new bytes are stored as its first.
    * @param fileId - The `id` of the file.
    * @param data - The new data string to replace the existing data.
    * @throws When the file row does not exist or is not writable by the caller — the same named
@@ -294,7 +525,15 @@ export class FileStorage implements FileStorageService {
       throw new Error(`File not found: ${fileId}`);
     }
 
-    await FileStorage.getDriver().updateFileData(fileId, data);
+    if (file.copiedFrom || file.bytesNextTry) {
+      // As system: neither column is open to a user's own write.
+      await getDbAsSystem<File>().update(tables.File, { id: file.id, copiedFrom: null, bytesNextTry: null });
+    }
+    if (file.bytesNextTry) {
+      await FileStorage.getDriver().createFile(file, data);
+    } else {
+      await FileStorage.getDriver().updateFileData(fileId, data);
+    }
     await this.dropDerivedFiles(file);
   }
 
@@ -343,20 +582,28 @@ export class FileStorage implements FileStorageService {
    * caller cannot read ({@link notFound}). The refusal carries no reason, file id or owner: the
    * maker's reason is the server's, logged here in one WARN, so nothing a caller reads tells a
    * refused copy from a file that is not there.
+   *
+   * A COPY WHOSE BYTES ARE STILL OWED ({@link copyForCaller}) is asked about first: no bytes are
+   * stored under its own id yet. It is served, whoever asks, its owner included, what anyone but
+   * the owner is served of the file it was made from, the same bytes it will hold. Where that
+   * file's row is gone the copy is not there, in the words above.
    */
   private async servedFileId(file: File): Promise<string> {
-    if (this.ownedByCaller(file)) {
+    let servedOf = file;
+    if (file.bytesNextTry) {
+      const madeFrom = file.copiedFrom
+        ? await getDbAsSystem<File>().get(tables.File, { id: file.copiedFrom })
+        : undefined;
+      if (!madeFrom) {
+        throw FileStorage.notFound();
+      }
+      servedOf = madeFrom;
+    } else if (this.ownedByCaller(file)) {
       return file.id;
     }
-    if (file.copyForOthers?._id) {
-      return file.copyForOthers._id;
-    }
-    const maker = getFileCopyForOthers();
-    if (!maker || !maker.appliesTo(file)) {
-      return file.id;
-    }
+
     try {
-      return await this.makeCopyForOthers(file);
+      return (await this.servedToOthers(servedOf)).fileId;
     } catch (error) {
       if (FileCopyRefused.is(error)) {
         this.logger.warn({
@@ -366,6 +613,44 @@ export class FileStorage implements FileStorageService {
         throw FileStorage.notFound();
       }
       throw error;
+    }
+  }
+
+  /**
+   * WHAT ANYONE BUT A FILE'S OWNER IS SERVED OF IT, decided from the file's row in this one place:
+   * the {@link FileCopyForOthers} copy the row names; the file's own bytes where no maker is
+   * registered or the maker does not apply to it; otherwise the copy, made now, once, and named on
+   * the row for every later read ({@link makeCopyForOthers}). Its askers: a read by anyone but the
+   * owner, a read of a copy whose bytes are still owed, and the storing of those bytes
+   * ({@link storeOwedBytes}). So a copy of a file is given what its reader was served, and never
+   * the original where a maker applies.
+   *
+   * `rowIsGone` says the row is durably deleted and what it names is still stored (the step that
+   * follows a delete). Nothing is then made or named: where the row names no copy and the maker
+   * applies, the maker's bytes of the file's own are answered themselves, and are stored nowhere
+   * by this method.
+   * @throws FileCopyRefused when the maker could not make the copy: the file is its owner's alone.
+   */
+  private async servedToOthers(file: File): Promise<{ fileId: string }>;
+  private async servedToOthers(file: File, rowIsGone: true): Promise<ServedToOthers>;
+  private async servedToOthers(file: File, rowIsGone?: true): Promise<ServedToOthers> {
+    if (file.copyForOthers?._id) {
+      return { fileId: file.copyForOthers._id };
+    }
+    const maker = getFileCopyForOthers();
+    if (!maker || !maker.appliesTo(file)) {
+      return { fileId: file.id };
+    }
+    if (!rowIsGone) {
+      return { fileId: await this.makeCopyForOthers(file) };
+    }
+
+    const original = Buffer.from(await FileStorage.getDriver().getFileData(file.id), 'base64');
+    try {
+      return { bytes: await maker.make(file, original) };
+    } catch (cause) {
+      // The maker's contract: a throw means no copy can be made — the file is the owner's alone.
+      throw new FileCopyRefused(file.id, cause);
     }
   }
 
@@ -558,6 +843,306 @@ export class FileStorage implements FileStorageService {
   }
 
   /**
+   * The rows of the caller's new copies of `files`, not yet written, and which file each answers
+   * for ({@link copyForCaller}). Each row is keyed before the write, so a copy can name the copies
+   * of its file's preview and stage variant, and they can name it.
+   *
+   * A file of the list is copied with the preview and the stage variant its row names, where the
+   * caller can read them: each is a row of the list where it is in it, and is put to the caller's
+   * own read where it is not ({@link readableAmong}, in the decision `decided` that answered the
+   * list, so a file that decision has answered is not asked about again). What a row names is
+   * never copied because the row names it: the caller's own read is the one way into a copy. A
+   * file of the caller's own that a row names is not copied either. Such a copy names the file's
+   * copy as its original only where
+   * the variant named the file as its own, so no copy ever names another user's file as its
+   * original. A file that another file of the list names is copied once, as that file's, and is
+   * its answer; it is copied by itself only where no file of the list was copied with it.
+   */
+  private async rowsOfNewCopies(
+    files: File[],
+    caller: string,
+    decided: Map<string, File | undefined>
+  ): Promise<{ rows: File[]; copyOf: Map<string, string> }> {
+    const rows: File[] = [];
+    const copyOf = new Map<string, string>();
+    if (files.length === 0) {
+      return { rows, copyOf };
+    }
+
+    const inTheList = new Map(files.map((file) => [file.id, file] as [string, File]));
+    const namedIds: string[] = [];
+    for (const file of files) {
+      for (const kind of FILE_VARIANT_KINDS) {
+        const namedId = file[kind]?._id;
+        if (namedId) {
+          namedIds.push(namedId);
+        }
+      }
+    }
+    const named = new Map(inTheList);
+    const readableNamed = await this.readableAmong(
+      namedIds.filter((namedId) => !inTheList.has(namedId)),
+      decided
+    );
+    for (const row of readableNamed) {
+      if (row.scope !== caller) {
+        named.set(row.id, row);
+      }
+    }
+
+    // A copy's bytes are first due one sweep period on: the sweep never tries a copy its own write is still storing.
+    const firstTry = moment().add(OwedByteDeletes.SWEEP_PERIOD_MINUTES, 'minutes');
+    const copyWithWhatItNames = async (file: File): Promise<void> => {
+      const copy = await this.rowOfANewCopy(file, caller, firstTry);
+      for (const kind of FILE_VARIANT_KINDS) {
+        const variant = named.get(file[kind]?._id ?? '');
+        if (!variant || variant.id === file.id) {
+          continue;
+        }
+        const variantCopy = await this.rowOfANewCopy(variant, caller, firstTry);
+        if (variant.variantOf?._id === file.id) {
+          variantCopy.variantOf = new Reference<File>(tables.File.name, copy.id);
+        }
+        copy[kind] = new Reference<File>(tables.File.name, variantCopy.id);
+        rows.push(variantCopy);
+        if (inTheList.has(variant.id) && !copyOf.has(variant.id)) {
+          copyOf.set(variant.id, variantCopy.id);
+        }
+      }
+      rows.push(copy);
+      copyOf.set(file.id, copy.id);
+    };
+
+    // The files no file of the list names first, each with what it names; then whatever that left unanswered.
+    const namedByAFileOfTheList = new Set(namedIds);
+    for (const file of files) {
+      if (!namedByAFileOfTheList.has(file.id)) {
+        await copyWithWhatItNames(file);
+      }
+    }
+    for (const file of files) {
+      if (!copyOf.has(file.id)) {
+        await copyWithWhatItNames(file);
+      }
+    }
+    return { rows, copyOf };
+  }
+
+  /**
+   * The row of a new copy of `file` in the caller's scope: its name, type, size, dimensions and
+   * duration, its provenance and what its pixels are ({@link carriedFrom}), and the two columns of
+   * a copy whose bytes are owed. No content hash (it is not the same bytes as the original's), no
+   * copy for others and no variant: the caller names those. A copy of a file whose own bytes are
+   * still owed is made from the file that one was made from, so no file is served through two.
+   */
+  private async rowOfANewCopy(file: File, caller: string, firstTry: moment.Moment): Promise<File> {
+    const newId = tables.File.columns.id.options?.defaultValue;
+    if (!newId) {
+      throw new Error(`The ${tables.File.name} table's id column issues no id: a row cannot be keyed before its write`);
+    }
+    return {
+      id: await newId(tables.File, {}),
+      name: file.name,
+      type: file.type,
+      size: file.size,
+      ...(file.width !== undefined && file.width !== null ? { width: file.width } : {}),
+      ...(file.height !== undefined && file.height !== null ? { height: file.height } : {}),
+      ...(file.durationMs !== undefined && file.durationMs !== null ? { durationMs: file.durationMs } : {}),
+      ...this.carriedFrom(file),
+      copiedFrom: file.bytesNextTry && file.copiedFrom ? file.copiedFrom : file.id,
+      bytesNextTry: firstTry,
+      scope: caller,
+    } as File;
+  }
+
+  /**
+   * Starts the storing of the bytes owed to these new copies and does not wait for it: the write
+   * that made them is durable, and its caller is answered without it. The copies are stored one at
+   * a time, behind those of the writes before this one ({@link firstStorings}). Whatever this
+   * leaves, a failure or a process that stops, the sweep finishes ({@link finishCopiesDue}).
+   *
+   * One write's storing never ends the next write's: a try answers how it ended and throws nothing,
+   * and anything thrown beside the tries is caught here, in one error line that holds the NAME of
+   * what was thrown, so the storing behind this one still runs.
+   */
+  private startStoring(copyIds: string[]): void {
+    FileStorage.firstStorings = FileStorage.firstStorings
+      .then(async () => {
+        const outcomes: OwedBytesOutcome[] = [];
+        for (const copyId of copyIds) {
+          outcomes.push(await this.storeOwedBytesOnce(copyId, { by: 'the write that made the copy' }));
+        }
+        this.logOwedBytes('after the write that made them', outcomes);
+      })
+      .catch((error: unknown) => {
+        this.logger.error({
+          message: 'The storing of bytes owed to copies of files stopped after the write that made them',
+          obj: { copies: copyIds.length, errorName: this.nameOf(error) },
+        });
+      });
+  }
+
+  /**
+   * One try at a copy's owed bytes at a time in this process: a try that finds another storing the
+   * same copy (the write that made it, and the delete of the file it was made from a moment later)
+   * waits for that one and then looks at the row again, instead of storing the same bytes beside it.
+   */
+  private storeOwedBytesOnce(copyId: string, attempt: OwedBytesTry): Promise<OwedBytesOutcome> {
+    const running = FileStorage.storingOwedBytes.get(copyId);
+    if (running) {
+      return running.then(() => this.storeOwedBytesOnce(copyId, attempt));
+    }
+    const storing = this.storeOwedBytes(copyId, attempt).finally(() => FileStorage.storingOwedBytes.delete(copyId));
+    FileStorage.storingOwedBytes.set(copyId, storing);
+    return storing;
+  }
+
+  /**
+   * ONE TRY AT THE BYTES STILL OWED TO A COPY. The copy's row is read again, as the system: a copy
+   * that is gone, that is owed nothing any more, or that its user has written new bytes to, is
+   * left. Then the bytes anyone but the owner is served of the file it was made from
+   * ({@link servedToOthers}) are stored under the copy's own id, and ONE transaction reads the row
+   * once more: where it still stands and is still owed, its date is emptied and its size becomes
+   * that of the bytes it now holds; where it is gone (its user deleted it while its bytes were
+   * being stored), the bytes just stored are written down as owed a delete (`OwedByteDeletes`).
+   *
+   * WHEN A COPY IS GIVEN UP: its date is emptied and no bytes are stored. The row stays and reads
+   * as any row whose bytes are missing. Three cases, and each try reads the ones it can meet:
+   * - AT THE DELETE of the file it was made from, any failure: once that step is over the file has
+   *   no row and no bytes, so nothing can store the copy later.
+   * - AT THE SWEEP, the file it was made from has no row and its delete is over (nothing is owed a
+   *   byte delete for it any more, so the step that follows its delete is not running and will
+   *   not run): the copy was not finished by that delete, and nothing can store it.
+   * - AT THE SWEEP, the copy is a day old and the store still answers that the bytes of the file
+   *   it was made from are not there, or the maker still refuses to make its copy for others. The
+   *   library reads any throw of the maker as a refusal, so one is tried again for a day before it
+   *   is believed.
+   * The write that made the copy never gives it up: it leaves every failure to the sweep.
+   * Any other failure leaves the copy owed, for the sweep's next round.
+   *
+   * Nothing is thrown: what ended the try is answered, with the name of what was thrown.
+   */
+  private async storeOwedBytes(copyId: string, attempt: OwedBytesTry): Promise<OwedBytesOutcome> {
+    try {
+      const system = getDbAsSystem<File>();
+      const copy = await system.get(tables.File, { id: copyId });
+      if (!copy || !copy.bytesNextTry || !copy.copiedFrom) {
+        return { ended: 'nothing owed' };
+      }
+
+      const deleted = attempt.by === 'the delete of the file it was made from' ? attempt.deleted : undefined;
+      const madeFrom = deleted ?? (await system.get(tables.File, { id: copy.copiedFrom }));
+      if (!madeFrom) {
+        if (attempt.by === 'the sweep' && !(await new OwedByteDeletes().owes(copy.copiedFrom))) {
+          await this.giveUp(copy);
+          return { ended: 'given up' };
+        }
+        return { ended: 'still owed' };
+      }
+
+      let bytes: Buffer;
+      try {
+        const served = deleted ? await this.servedToOthers(madeFrom, true) : await this.servedToOthers(madeFrom);
+        bytes =
+          'bytes' in served
+            ? served.bytes
+            : Buffer.from(await FileStorage.getDriver().getFileData(served.fileId), 'base64');
+      } catch (error) {
+        const mayLast = FileCopyRefused.is(error) || FileStorageError.isNotFound(error);
+        if (deleted || (attempt.by === 'the sweep' && mayLast && this.isADayOld(copy, attempt.now))) {
+          await this.giveUp(copy);
+          return { ended: 'given up', errorName: this.nameOf(error) };
+        }
+        return { ended: 'still owed', errorName: this.nameOf(error) };
+      }
+
+      try {
+        await FileStorage.getDriver().createFile({ ...copy, size: bytes.length }, bytes.toString('base64'));
+      } catch (error) {
+        if (deleted) {
+          await this.giveUp(copy);
+          return { ended: 'given up', errorName: this.nameOf(error) };
+        }
+        return { ended: 'still owed', errorName: this.nameOf(error) };
+      }
+
+      await system.runTransaction(async () => {
+        const current = await system.get(tables.File, { id: copy.id });
+        if (!current) {
+          await new OwedByteDeletes().owe([copy.id]);
+        } else if (current.bytesNextTry && current.copiedFrom === copy.copiedFrom) {
+          await system.update(tables.File, { id: copy.id, bytesNextTry: null, size: bytes.length });
+        }
+      });
+      return { ended: 'stored' };
+    } catch (error) {
+      return { ended: 'still owed', errorName: this.nameOf(error) };
+    }
+  }
+
+  /** Gives a copy up: its date is emptied where it is still set, and nothing else of the row changes. */
+  private async giveUp(copy: File): Promise<void> {
+    await getDbAsSystem<File>().update(
+      tables.File,
+      { bytesNextTry: null },
+      new QueryBuilderFactory()
+        .getQueryBuilder(tables.File)
+        .condition({ field: 'id', operator: '=', value: copy.id })
+        .condition({ field: 'bytesNextTry', operator: 'IS NOT NULL' })
+    );
+  }
+
+  /** Whether a copy was made a day ago or more: the age from which the library calls an owed byte delete old. */
+  private isADayOld(copy: File, now: moment.Moment): boolean {
+    return !copy.created.isAfter(now.clone().subtract(OwedByteDeletes.OLD_AFTER_HOURS, 'hours'));
+  }
+
+  /** Moves the date these copies' bytes are next due to `nextTry`. */
+  private async moveBytesNextTry(copies: File[], nextTry: moment.Moment): Promise<void> {
+    const system = getDbAsSystem<File>();
+    for (const ids of this.inReads(copies.map((copy) => copy.id))) {
+      await system.update(tables.File, { bytesNextTry: nextTry }, this.filesWhere('id', ids));
+    }
+  }
+
+  /**
+   * One line for the tries of one write, one delete or one round that did not all end stored: how
+   * many copies were stored, are still owed and were given up, and the names of what was thrown.
+   * Counts and names only: no id, no file's name, and never the words of what was thrown. A line
+   * that holds a copy given up is an error line; one that holds only copies still owed, a warning.
+   */
+  private logOwedBytes(when: string, outcomes: OwedBytesOutcome[]): void {
+    const count = (ended: OwedBytesOutcome['ended']) => outcomes.filter((outcome) => outcome.ended === ended).length;
+    const stillOwed = count('still owed');
+    const givenUp = count('given up');
+    if (stillOwed === 0 && givenUp === 0) {
+      return;
+    }
+
+    const errorNames: string[] = [];
+    for (const outcome of outcomes) {
+      if (outcome.errorName && errorNames.indexOf(outcome.errorName) === -1) {
+        errorNames.push(outcome.errorName);
+      }
+    }
+    const line = {
+      message: `Bytes owed to copies of files were not all stored ${when}`,
+      obj: { stored: count('stored'), stillOwed, givenUp, errorNames },
+    };
+    if (givenUp > 0) {
+      this.logger.error(line);
+    } else {
+      this.logger.warn(line);
+    }
+  }
+
+  /** The name of what was thrown (`Error`, `FileStorageError`): the kind of failure, without its words. */
+  private nameOf(error: unknown): string | undefined {
+    const name = (error as { name?: unknown } | null | undefined)?.name;
+    return typeof name === 'string' ? name : undefined;
+  }
+
+  /**
    * The rows, among `fileIds`, that the caller can read: {@link getFile}'s decision made for a
    * whole list, each of its three checks asked once for the list instead of once for each file.
    * The caller's own files answer by one scoped read. Of the rest, read as system in one read, a
@@ -565,9 +1150,12 @@ export class FileStorage implements FileStorageService {
    * and any other row when a registered {@link FileReachabilityResolver} vouches for it. An id
    * with no row, and a row nothing lets the caller read, are left out, and the answer does not
    * tell the two apart. The rows come in the order of `fileIds`, each once.
+   *
+   * `answers` carries one decision across more than one ask: a caller that asks about a list and
+   * then about what the rows of that list name hands in the same map, and a file the first ask
+   * answered is not asked about again.
    */
-  private async readableAmong(fileIds: string[]): Promise<File[]> {
-    const answers = new Map<string, File | undefined>();
+  private async readableAmong(fileIds: string[], answers: Map<string, File | undefined> = new Map()): Promise<File[]> {
     await this.answerReadable(fileIds, answers);
     const readable: File[] = [];
     for (const fileId of Array.from(new Set(fileIds))) {
@@ -677,7 +1265,7 @@ export class FileStorage implements FileStorageService {
   }
 
   /** A query for the file rows whose `column` holds one of `values`. */
-  private filesWhere(column: 'id', values: string[]): QueryBuilder<File> {
+  private filesWhere(column: 'id' | 'copiedFrom', values: string[]): QueryBuilder<File> {
     return new QueryBuilderFactory()
       .getQueryBuilder(tables.File)
       .condition({ field: column, operator: 'IN', value: values });

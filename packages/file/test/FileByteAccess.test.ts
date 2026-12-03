@@ -1,7 +1,10 @@
+import { getDbAsSystem } from '@proteinjs/db';
 import { SourceRepository } from '@proteinjs/reflection';
-import { User } from '@proteinjs/user';
+import { User, getScopedDb } from '@proteinjs/user';
 import { ServiceRefusal } from '@proteinjs/service';
+import moment from 'moment';
 import { File } from '../src/tables/FileTable';
+import { tables } from '../src/tables/tables';
 import { FileStorage } from '../src/FileStorage';
 import { DbFileStorageDriver } from '../src/DbFileStorageDriver';
 import { FileTestEnvironment } from './FileTestEnvironment';
@@ -36,6 +39,8 @@ const poisonBase64 = poisonBytes.toString('base64');
 const testEnv = new FileTestEnvironment();
 type SourceRepositoryInternals = { objectCache: Record<string, unknown[]> };
 const objectCache = () => (SourceRepository.get() as unknown as SourceRepositoryInternals).objectCache;
+/** The start of the storing of a copy's bytes, which a write makes once it is durable: held back through a typed cast. */
+type FileStorageInternals = { startStoring(copyIds: string[]): void };
 
 let owner: User;
 let recipient: User;
@@ -145,5 +150,81 @@ describe('byte writes gate on the caller WRITING the row (owner scope; read-reac
     await new FileStorage().updateFileData(file.id, poisonBase64);
 
     expect(await new FileStorage().getFileData(file.id)).toEqual(poisonBase64);
+  });
+});
+
+/**
+ * A copy of another user's file (`FileStorage.copyForCaller`) says on its own row which file its
+ * bytes come from (`copiedFrom`) and whether they are still owed (`bytesNextTry`), and while they
+ * are owed every door serves the copy through the file `copiedFrom` names. Both columns are the
+ * library's alone to write, as the system. That is shown here by what each way of writing leaves
+ * on the row, read as the system, and not by how the columns are declared.
+ */
+describe('the two columns of a copy are closed to a user’s own write', () => {
+  /** What the row holds in the two columns, read as the system. */
+  const columnsOf = async (fileId: string): Promise<[string | null, number | null]> => {
+    const row = (await getDbAsSystem().get(tables.File, { id: fileId }))!;
+    return [row.copiedFrom ?? null, row.bytesNextTry ? row.bytesNextTry.valueOf() : null];
+  };
+  const fileNamed = (name: string) => ({ name, type: 'application/octet-stream', size: rawBytes.length });
+
+  it('a user’s write can neither set nor change `copiedFrom` or `bytesNextTry`, through the service’s create and its update or through the table’s own insert and update; and new bytes a user writes to their copy empty both', async () => {
+    const anothers = await createOwnerFile('another-users.bin');
+    const anothersOther = await createOwnerFile('another-users-other.bin');
+    // The two columns as a user's own write might carry them: the id of a file, and a date.
+    const claimed = { copiedFrom: anothers.id, bytesNextTry: moment().add(1, 'hour') };
+    testEnv.actAs(stranger);
+
+    // SET AT AN INSERT: the service's create, and the table's own insert.
+    const created = await new FileStorage().createFile({ ...fileNamed('claimed.bin'), ...claimed } as File, rawBase64);
+    const inserted = await getScopedDb().insert(tables.File, { ...fileNamed('claimed-too.bin'), ...claimed });
+    expect(await columnsOf(created.id)).toEqual([null, null]);
+    expect(await columnsOf(inserted.id)).toEqual([null, null]);
+
+    // SET AT AN UPDATE: the service's update, and the table's own, by the row's id and by a query.
+    await new FileStorage().updateFile({ ...fileNamed('renamed.bin'), id: created.id, ...claimed } as File);
+    await getScopedDb().update(tables.File, { id: inserted.id, name: 'renamed-too.bin', ...claimed });
+    await getScopedDb().update(tables.File, { ...claimed }, { id: inserted.id });
+    expect(await columnsOf(created.id)).toEqual([null, null]);
+    expect(await columnsOf(inserted.id)).toEqual([null, null]);
+    // The rest of each update landed: only the two columns were left out of it.
+    expect((await getDbAsSystem().get(tables.File, { id: created.id }))!.name).toEqual('renamed.bin');
+    expect((await getDbAsSystem().get(tables.File, { id: inserted.id }))!.name).toEqual('renamed-too.bin');
+    // Each row reads as what its own user stored under it: the created file's bytes, and no bytes for the bare row.
+    expect(await new FileStorage().getFileData(created.id)).toEqual(rawBase64);
+    await expect(new FileStorage().getFileData(inserted.id)).rejects.toMatchObject({ code: 'not-found' });
+
+    // CHANGED ON A COPY: a copy the library made for a user who can read the file, its bytes still owed.
+    reachableFileIds.add(anothers.id);
+    testEnv.actAs(recipient);
+    const startOfStoring = jest
+      .spyOn(FileStorage.prototype as unknown as FileStorageInternals, 'startStoring')
+      .mockImplementation(() => undefined);
+    let copyId: string;
+    try {
+      copyId = (await new FileStorage().copyForCaller([anothers.id])).get(anothers.id)!;
+    } finally {
+      startOfStoring.mockRestore();
+    }
+    const asMade = await columnsOf(copyId);
+    expect(asMade[0]).toEqual(anothers.id);
+    expect(asMade[1]).not.toBeNull();
+
+    const elsewhere = { copiedFrom: anothersOther.id, bytesNextTry: moment().add(2, 'days') };
+    await new FileStorage().updateFile({ ...fileNamed('another-users.bin'), id: copyId, ...elsewhere } as File);
+    await getScopedDb().update(tables.File, { id: copyId, ...elsewhere });
+    await getScopedDb().update(tables.File, { copiedFrom: null, bytesNextTry: null }, { id: copyId });
+    expect(await columnsOf(copyId)).toEqual(asMade);
+    // It is still served through the file it was made from, and not the file the writes named.
+    expect(await new FileStorage().getFileData(copyId)).toEqual(rawBase64);
+
+    // NEW BYTES THE USER WRITES TO THE COPY make it a file of its own: both columns are emptied, by the library.
+    await new FileStorage().updateFileData(copyId, poisonBase64);
+    expect(await columnsOf(copyId)).toEqual([null, null]);
+    expect(await new FileStorage().getFileData(copyId)).toEqual(poisonBase64);
+    expect((await new FileStorage().ownCopiesOf([anothers.id])).size).toEqual(0);
+    // The file it was made from is as it was.
+    testEnv.actAs(owner);
+    expect(await new FileStorage().getFileData(anothers.id)).toEqual(rawBase64);
   });
 });

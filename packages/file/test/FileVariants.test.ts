@@ -113,6 +113,9 @@ type UserAuthInternals = { userRepo?: unknown };
 type SourceRepositoryInternals = { objectCache: Record<string, unknown[]> };
 /** The making itself, reached directly: what two PROCESSES do (each past its own in-flight check). */
 type FileStorageInternals = { makeVariant(file: File, kind: FileVariantKind, bytes: Buffer): Promise<string> };
+/** The storing of a copy's owed bytes, reached through a typed cast: the start a write makes, and the storing those starts wait behind. */
+type FileStorageCopyInternals = { startStoring(copyIds: string[]): void };
+type FileStorageCopyStatics = { firstStorings: Promise<void> };
 const objectCache = () => (SourceRepository.get() as unknown as SourceRepositoryInternals).objectCache;
 
 let owner: User;
@@ -600,5 +603,48 @@ describe('the route — GET /file/:id/variant/:kind is the one URL a surface ask
     expect((mine.body as Buffer).equals(driver.store.get(stageRow.id)!)).toBe(true);
     expect(copyMakerCalls).toEqual([stageRow.id]);
     expect((await fileRowsInScope(recipient.id)).map((row) => row.id)).toEqual([]);
+  });
+
+  it('a copy of another user’s picture whose bytes are still owed is served as the picture itself for a variant it has not got, and derives the variant from its own bytes once they are stored', async () => {
+    const file = await createOwnerPicture('copied-before-its-stage.jpg');
+    reachableFileIds.add(file.id);
+    // The storing a write starts once it is durable is held back: the copy's bytes stay owed.
+    const held: string[][] = [];
+    const startStoring = (FileStorage.prototype as unknown as FileStorageCopyInternals).startStoring;
+    const startOfStoring = jest
+      .spyOn(FileStorage.prototype as unknown as FileStorageCopyInternals, 'startStoring')
+      .mockImplementation((copyIds: string[]) => {
+        held.push(copyIds);
+      });
+    let copyId: string;
+    let whileOwed: ResponseRecorder;
+    try {
+      testEnv.actAs(recipient);
+      copyId = (await new FileStorage().copyForCaller([file.id])).get(file.id)!;
+      whileOwed = await invokeVariantRoute(copyId, 'stage');
+    } finally {
+      startOfStoring.mockRestore();
+    }
+
+    // The picture itself, with its own headers, through the file the copy was made from: nothing was made, and the row names no stage.
+    expect(whileOwed.statusCode).toBeUndefined();
+    expect((whileOwed.body as Buffer).equals(originalBytes)).toBe(true);
+    expect(whileOwed.headers['content-type']).toEqual('image/jpeg');
+    expect(makerCalls).toEqual([]);
+    expect((await rowAsSystem(copyId))!.stage?._id ?? null).toBeNull();
+    expect(driver.store.has(copyId)).toBe(false);
+
+    // The copy's bytes are stored, as its write would have stored them.
+    for (const copyIds of held) {
+      startStoring.call(new FileStorage(), copyIds);
+    }
+    await (FileStorage as unknown as FileStorageCopyStatics).firstStorings;
+    const once = await invokeVariantRoute(copyId, 'stage');
+
+    // The stage is made from the copy's own bytes, as a file of the copy's own user that names the copy.
+    expect(makerCalls.map((call) => [call.fileId, call.kind])).toEqual([[copyId, 'stage']]);
+    expect((once.body as Buffer).equals(variantOf('stage', originalBytes))).toBe(true);
+    const stage = (await rowAsSystem((await rowAsSystem(copyId))!.stage!._id!))!;
+    expect([stage.scope, stage.variantOf?._id]).toEqual([recipient.id, copyId]);
   });
 });

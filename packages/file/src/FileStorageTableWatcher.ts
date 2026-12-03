@@ -2,6 +2,7 @@ import { Db, QueryBuilderFactory, Table, TableWatcher } from '@proteinjs/db';
 import { Logger } from '@proteinjs/logger';
 import { File, FileTable } from './tables/FileTable';
 import { tables } from './tables/tables';
+import { FileStorage } from './FileStorage';
 import { OwedByteDeletes } from './OwedByteDeletes';
 
 /**
@@ -19,7 +20,16 @@ import { OwedByteDeletes } from './OwedByteDeletes';
  * reach this step, so a row that is still there still has its bytes and every derived File it
  * names, wherever this watcher stands among the table's watchers.
  *
- * THE DERIVED FILES GO FIRST (`deleteDerivedFiles`): the Files the deleted rows name in the
+ * FIRST, THE COPIES STILL OWED THEIR BYTES FROM THE DELETED FILES ARE FINISHED
+ * (`finishCopiesOwedFrom`). Another user's copy of a file (`FileStorage.copyForCaller`) is a row
+ * of its own whose bytes are stored after the write that made it, and until then it is served
+ * through the file it was made from. A delete that lands in that time would leave the copy with
+ * no bytes for good. So this step first stores the bytes of every such copy, as the system and
+ * whoever's the copy is, from what the deleted rows name, which is all still stored at this
+ * point. It costs one read by an index at each delete of file rows. Nothing is held back from any
+ * delete for it, and a copy the step cannot finish is given up.
+ *
+ * THEN THE DERIVED FILES GO (`deleteDerivedFiles`): the Files the deleted rows name in the
  * table's derived file columns, deleted through the Db the step is handed. Each such delete is an
  * ordinary delete of file rows: the table's watchers are asked about it, and this step is told of
  * it in turn, so a derived File's bytes and its own derived Files go the same way. What that
@@ -69,9 +79,30 @@ export class FileStorageTableWatcher implements TableWatcher<File> {
   }
 
   async afterDeleteDurable<T extends File>(deletedRecords: T[], db?: Db): Promise<void> {
+    await this.finishCopiesOwedFrom(deletedRecords);
     // Optional in the hook contract for implementers that do not need it; the Db hands it to every hook.
     await this.deleteDerivedFiles(deletedRecords, db!);
     await this.owedByteDeletes.settle(deletedRecords.map((record) => record.id));
+  }
+
+  /**
+   * Has the bytes stored of every copy that is still owed them from the deleted rows
+   * (`FileStorage.finishCopiesOwedFrom`), while the rows' derived files and their own bytes are
+   * all still there. Rows with no such copy cost one read by an index and nothing else.
+   *
+   * A failure is caught here: the file's delete has already happened, and its derived files and
+   * its bytes are still deleted. Its error line carries the number of deleted rows and the NAME of
+   * what was thrown, never its message.
+   */
+  private async finishCopiesOwedFrom(deletedRecords: File[]): Promise<void> {
+    try {
+      await new FileStorage().finishCopiesOwedFrom(deletedRecords);
+    } catch (error) {
+      this.logger.error({
+        message: `The copies still owed their bytes from deleted file records could not be finished`,
+        obj: { deletedFiles: deletedRecords.length, errorName: this.nameOf(error) },
+      });
+    }
   }
 
   /**

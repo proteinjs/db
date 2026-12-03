@@ -1,4 +1,4 @@
-import { Reference, getDbAsSystem } from '@proteinjs/db';
+import { QueryBuilderFactory, Reference, getDbAsSystem } from '@proteinjs/db';
 import { SourceRepository } from '@proteinjs/reflection';
 import { UserAuth, UserRepo, User } from '@proteinjs/user';
 import { File } from '../src/tables/FileTable';
@@ -106,6 +106,8 @@ type SourceRepositoryInternals = { objectCache: Record<string, unknown[]> };
 const objectCache = () => (SourceRepository.get() as unknown as SourceRepositoryInternals).objectCache;
 /** The read decision made for a list, which the library's own callers ask and no door does: reached through a typed cast. */
 type FileStorageInternals = { readableAmong(fileIds: string[]): Promise<File[]> };
+/** The storing of copies' bytes that this process's writes have started and nothing waits for: a case waits for its end. */
+type FileStorageStatics = { firstStorings: Promise<void> };
 
 let owner: User;
 let recipient: User;
@@ -260,6 +262,57 @@ describe('the read decision, asked of many files at once', () => {
       objectCache()['@proteinjs/db-file/FileReachabilityResolver'] = registered;
     }
     expect(listsAsked).toEqual([[shared.id, unshared.id].sort()]);
+  });
+
+  it('a copy of the caller’s own is made only of a file their read answers: a file nothing lets them read and an id with no row are left out, with no error, and nothing is stored for either; and of what a copied file’s row names, only what that read answers too is copied with it', async () => {
+    const driver = new ProxyDriver();
+    testEnv.setDriver(driver);
+    const shared = await createOwnerFile('shared-and-copied.png', 'image/png');
+    const unshared = await createOwnerFile('unshared-and-not-copied.png', 'image/png');
+    reachableFileIds.add(shared.id);
+    // The shared file's row names two files: as its stage, a variant of it, which whoever reads the file can
+    // read; and as its preview, a file the recipient cannot read.
+    const stage = await variantOf(shared);
+    driver.store.set(stage.id, rawBytes);
+    await getDbAsSystem().update(tables.File, {
+      id: shared.id,
+      stage: new Reference<File>(tables.File.name, stage.id),
+      preview: new Reference<File>(tables.File.name, unshared.id),
+    });
+    const rowsOf = async (user: User): Promise<File[]> =>
+      await getDbAsSystem().query(
+        tables.File,
+        new QueryBuilderFactory()
+          .getQueryBuilder(tables.File)
+          .condition({ field: 'scope', operator: '=', value: user.id })
+      );
+    testEnv.actAs(recipient);
+    const rowsBefore = (await rowsOf(recipient)).length;
+
+    const leftOut = await new FileStorage().copyForCaller([unshared.id, 'no-such-file']);
+    await (FileStorage as unknown as FileStorageStatics).firstStorings;
+
+    expect(leftOut.size).toEqual(0);
+    expect((await rowsOf(recipient)).length).toEqual(rowsBefore);
+    expect(Array.from(driver.store.keys()).sort()).toEqual([shared.id, unshared.id, stage.id].sort());
+
+    // Beside them, the file their read does answer is copied: the two are told apart by that read alone.
+    const copied = await new FileStorage().copyForCaller([unshared.id, shared.id, 'no-such-file']);
+    await (FileStorage as unknown as FileStorageStatics).firstStorings;
+    expect(Array.from(copied.keys())).toEqual([shared.id]);
+    const copy = (await getDbAsSystem().get(tables.File, { id: copied.get(shared.id)! }))!;
+    expect(driver.store.has(copy.id)).toBe(true);
+    // OF WHAT ITS ROW NAMES: the stage is copied with it and named on the copy; the preview is not, and the copy
+    // names none. Nothing of the recipient's was made from the file they cannot read.
+    const stageOfTheCopy = (await getDbAsSystem().get(tables.File, { id: copy.stage!._id! }))!;
+    expect([stageOfTheCopy.scope, stageOfTheCopy.copiedFrom, stageOfTheCopy.variantOf?._id]).toEqual([
+      recipient.id,
+      stage.id,
+      copy.id,
+    ]);
+    expect(copy.preview?._id ?? null).toBeNull();
+    const madeFrom = (await rowsOf(recipient)).map((row) => row.copiedFrom).filter((from) => !!from);
+    expect(madeFrom.sort()).toEqual([shared.id, stage.id].sort());
   });
 });
 

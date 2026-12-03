@@ -1,4 +1,4 @@
-import { getDbAsSystem, QueryBuilderFactory } from '@proteinjs/db';
+import { getDbAsSystem, QueryBuilderFactory, Reference } from '@proteinjs/db';
 import { DefaultLogWriter, Log, Logger } from '@proteinjs/logger';
 import { Interface, Method, SourceRepository, TypeAliasDeclaration } from '@proteinjs/reflection';
 import { Serializer } from '@proteinjs/serializer';
@@ -13,8 +13,11 @@ import { ServiceRefusal } from '@proteinjs/service';
 import { ServiceExecutor } from '@proteinjs/service/dist/src/ServiceExecutor';
 import { ServiceRouter } from '@proteinjs/service/dist/src/ServiceRouter';
 import { FileStorageDriver } from '../src/FileStorageDriver';
+import { FileStorageError } from '../src/FileStorageError';
+import { OwedByteDeletes } from '../src/OwedByteDeletes';
 import { getFile } from '../src/routes/getFile';
 import { FileTestEnvironment } from './FileTestEnvironment';
+import moment from 'moment';
 
 /**
  * A file's bytes are the owner's, kept as they arrived; what anyone ELSE is served is a copy the
@@ -45,7 +48,8 @@ class ProxyDriver implements FileStorageDriver {
   async getFileData(fileId: string): Promise<string> {
     const data = this.store.get(fileId);
     if (data === undefined) {
-      throw new Error(`No such object: ${fileId}`);
+      // The driver contract's one answer for bytes that are not there.
+      throw new FileStorageError('not-found', `getFileData failed for file ${fileId}`);
     }
     return data.toString('base64');
   }
@@ -149,9 +153,17 @@ type SourceRepositoryInternals = { objectCache: Record<string, unknown[]> };
 const objectCache = () => (SourceRepository.get() as unknown as SourceRepositoryInternals).objectCache;
 /** The row's seat for the copy — read by name so the suite states the contract, not the type. */
 type FileWithCopy = File & { copyForOthers?: { _id: string | null } | null };
+/**
+ * What a case reaches of the storing of a copy's owed bytes, through a typed cast: the start that a
+ * write makes once it is durable, and the storing those starts are waiting behind.
+ */
+type FileStorageInternals = { startStoring(copyIds: string[]): void };
+type FileStorageStatics = { firstStorings: Promise<void> };
 
 let owner: User;
 let recipient: User;
+/** A user who reads what the recipient holds: the copy for others' "others", one further on. */
+let reader: User;
 const reachableFileIds = new Set<string>();
 /** Every call the maker took: which file, and the bytes it was handed. */
 let makerCalls: Array<{ fileId: string; bytes: Buffer }> = [];
@@ -208,6 +220,7 @@ beforeAll(async () => {
   registerMaker();
   owner = await testEnv.createUser({ name: 'File owner', email: 'copy-owner@test.local' });
   recipient = await testEnv.createUser({ name: 'Share recipient', email: 'copy-recipient@test.local' });
+  reader = await testEnv.createUser({ name: 'A reader of the recipient', email: 'copy-reader@test.local' });
   testEnv.actAs(owner);
 });
 
@@ -698,5 +711,265 @@ describe('ONE REFUSAL AT EVERY DOOR — a file no copy can be made of is not fou
     ]);
     expect(await answersFor(unreachable.id)).toEqual(refusal);
     expect(await answersFor('no-such-file')).toEqual(refusal);
+  });
+});
+
+/**
+ * A user who can read another user's file can be given a copy of their own of it
+ * (`FileStorage.copyForCaller`): a row in their own scope, made at once, whose bytes are stored
+ * after the write that made it. What the copy holds is what its user was served, the copy for
+ * others, never the original. Until its bytes are stored it is served through the file it was made
+ * from; the delete of that file finishes it first; and its user's later asks for the same file are
+ * answered with the same copy, also after that file is gone.
+ */
+describe('a copy of the caller’s own of a file they can read', () => {
+  const driver = new ProxyDriver();
+  /** The copies of each write whose storing a case held back, in the order the writes became durable. */
+  let held: string[][] = [];
+  let startOfStoring: jest.SpyInstance | undefined;
+  const startStoring = (FileStorage.prototype as unknown as FileStorageInternals).startStoring;
+
+  /** Holds back the storing every write starts once it is durable: the copies made from here on stay owed their bytes. */
+  const holdTheStoring = () => {
+    held = [];
+    startOfStoring = jest
+      .spyOn(FileStorage.prototype as unknown as FileStorageInternals, 'startStoring')
+      .mockImplementation((copyIds: string[]) => {
+        held.push(copyIds);
+      });
+  };
+  /** Every storing the writes of this process have started has ended. */
+  const theStoringEnds = () => (FileStorage as unknown as FileStorageStatics).firstStorings;
+  /** Starts the storing that was held back, as the writes would have, and waits for its end. */
+  const storeWhatWasHeld = async () => {
+    for (const copyIds of held.splice(0)) {
+      startStoring.call(new FileStorage(), copyIds);
+    }
+    await theStoringEnds();
+  };
+  const copyAs = async (user: User, fileIds: string[]): Promise<Map<string, string>> => {
+    testEnv.actAs(user);
+    return await new FileStorage().copyForCaller(fileIds);
+  };
+  /** One round of the sweep for the copies, run as a timer runs it, with no user in context. */
+  const sweepAt = (when: moment.Moment) => testEnv.asNobody(() => new FileStorage().finishCopiesDue(when));
+  const periodsOn = (periods: number) => moment().add(periods * OwedByteDeletes.SWEEP_PERIOD_MINUTES, 'minutes');
+  /** The preview of a file as the library names one: a file of the same user that names its original, named on the original's row. */
+  const previewOf = async (file: File, bytes: Buffer): Promise<File> => {
+    const preview = await getDbAsSystem().insert(tables.File, {
+      name: `(preview) ${file.name}`,
+      type: file.type,
+      size: bytes.length,
+      variantOf: new Reference<File>(tables.File.name, file.id),
+      scope: file.scope,
+    });
+    driver.store.set(preview.id, bytes);
+    await getDbAsSystem().update(tables.File, {
+      id: file.id,
+      preview: new Reference<File>(tables.File.name, preview.id),
+    });
+    return preview;
+  };
+  const previewBytes = Buffer.concat([Buffer.from('PREVIEW:'), LOCATION_MARKER]);
+
+  beforeAll(() => {
+    testEnv.setDriver(driver);
+  });
+
+  afterEach(async () => {
+    startOfStoring?.mockRestore();
+    startOfStoring = undefined;
+    await theStoringEnds();
+  });
+
+  it('a copy made by a user who reads another user’s file through a row is served, to that user and to a reader of theirs, the bytes anyone but the owner is served of that file, before any bytes of its own are stored, and never the original', async () => {
+    const file = await createOwnerFile('lent.jpg', 'image/jpeg');
+    await getDbAsSystem().update(tables.File, { id: file.id, width: 640, height: 480, contentHash: 'a'.repeat(64) });
+    reachableFileIds.add(file.id);
+    holdTheStoring();
+
+    const copyId = (await copyAs(recipient, [file.id])).get(file.id)!;
+
+    // A row of the recipient's own, made from the file, with the file's name, type and dimensions and no hash of bytes it does not hold.
+    const copy = (await rowAsSystem(copyId))!;
+    expect(copyId).not.toEqual(file.id);
+    expect([copy.scope, copy.name, copy.type, copy.width, copy.height, copy.copiedFrom]).toEqual([
+      recipient.id,
+      'lent.jpg',
+      'image/jpeg',
+      640,
+      480,
+      file.id,
+    ]);
+    expect(copy.contentHash ?? null).toBeNull();
+    expect(copy.copyForOthers?._id ?? null).toBeNull();
+    expect(moment.isMoment(copy.bytesNextTry)).toBe(true);
+    // No bytes are stored under its own id, and it is served all the same: to its user, and to a reader of theirs.
+    expect(driver.store.has(copyId)).toBe(false);
+    const theirs = await bytesAs(recipient, copyId);
+    reachableFileIds.add(copyId);
+    const theirReaders = await bytesAs(reader, copyId);
+    testEnv.actAs(recipient);
+    const routed = await invokeRoute(copyId);
+
+    for (const served of [theirs, theirReaders, routed.body as Buffer]) {
+      expect(served.equals(copyOf(originalBytes))).toBe(true);
+      expect(served.includes(LOCATION_MARKER)).toBe(false);
+    }
+    expect([routed.headers['content-type'], routed.headers['content-disposition']]).toEqual([
+      'image/jpeg',
+      'inline; filename="lent.jpg"',
+    ]);
+    // Once its bytes are stored they are those same bytes, under its own id, and the row says how many.
+    await storeWhatWasHeld();
+    expect(driver.store.get(copyId)!.equals(copyOf(originalBytes))).toBe(true);
+    const stored = (await rowAsSystem(copyId))!;
+    expect([stored.bytesNextTry ?? null, stored.size, stored.copiedFrom]).toEqual([
+      null,
+      copyOf(originalBytes).length,
+      file.id,
+    ]);
+    expect((await bytesAs(recipient, copyId)).equals(copyOf(originalBytes))).toBe(true);
+    // The file it was made from is untouched, and still serves its owner the original.
+    expect((await bytesAs(owner, file.id)).equals(originalBytes)).toBe(true);
+  });
+
+  it('once a copy’s bytes are stored, the delete of the file it was made from leaves the copy’s row, its bytes and its preview', async () => {
+    const file = await createOwnerFile('lent-with-a-preview.jpg', 'image/jpeg');
+    const preview = await previewOf(file, previewBytes);
+    reachableFileIds.add(file.id);
+
+    const copyId = (await copyAs(recipient, [file.id])).get(file.id)!;
+    await theStoringEnds();
+    // The copy names a preview of its own: a row of the recipient's, made from the file's preview, that names the copy as its original.
+    const copyPreviewId = (await rowAsSystem(copyId))!.preview!._id!;
+    const copyPreview = (await rowAsSystem(copyPreviewId))!;
+    expect([copyPreview.scope, copyPreview.copiedFrom, copyPreview.variantOf?._id]).toEqual([
+      recipient.id,
+      preview.id,
+      copyId,
+    ]);
+    expect(driver.store.has(copyId)).toBe(true);
+    expect(driver.store.has(copyPreviewId)).toBe(true);
+
+    testEnv.actAs(owner);
+    await new FileStorage().deleteFile(file.id);
+
+    expect(await rowAsSystem(file.id)).toBeUndefined();
+    expect(await rowAsSystem(preview.id)).toBeUndefined();
+    expect([driver.store.has(file.id), driver.store.has(preview.id)]).toEqual([false, false]);
+    expect((await rowAsSystem(copyId))!.preview?._id).toEqual(copyPreviewId);
+    expect(await rowAsSystem(copyPreviewId)).toBeDefined();
+    expect(driver.store.get(copyId)!.equals(copyOf(originalBytes))).toBe(true);
+    expect(driver.store.get(copyPreviewId)!.equals(copyOf(previewBytes))).toBe(true);
+    expect((await bytesAs(recipient, copyId)).equals(copyOf(originalBytes))).toBe(true);
+  });
+
+  it('THE FILE IS DELETED WHILE THE COPY’S BYTES ARE STILL OWED: the copy and its preview end whole, the file’s rows and bytes are gone, and nothing was made in the owner’s scope for it', async () => {
+    const file = await createOwnerFile('deleted-under-a-copy.jpg', 'image/jpeg');
+    const preview = await previewOf(file, previewBytes);
+    reachableFileIds.add(file.id);
+    holdTheStoring();
+    const copyId = (await copyAs(recipient, [file.id])).get(file.id)!;
+    const copyPreviewId = (await rowAsSystem(copyId))!.preview!._id!;
+    expect([driver.store.has(copyId), driver.store.has(copyPreviewId)]).toEqual([false, false]);
+    const ownersRowsBefore = (await fileRowsInScope(owner.id)).length;
+
+    testEnv.actAs(owner);
+    await new FileStorage().deleteFile(file.id);
+
+    // The file is gone, rows and bytes, with its preview.
+    expect(await rowAsSystem(file.id)).toBeUndefined();
+    expect(await rowAsSystem(preview.id)).toBeUndefined();
+    expect([driver.store.has(file.id), driver.store.has(preview.id)]).toEqual([false, false]);
+    // The copy is whole: the bytes anyone but the owner was served, under its own id, and it is owed nothing more.
+    expect(driver.store.get(copyId)!.equals(copyOf(originalBytes))).toBe(true);
+    expect(driver.store.get(copyPreviewId)!.equals(copyOf(previewBytes))).toBe(true);
+    expect((await rowAsSystem(copyId))!.bytesNextTry ?? null).toBeNull();
+    expect((await rowAsSystem(copyPreviewId))!.bytesNextTry ?? null).toBeNull();
+    expect((await bytesAs(recipient, copyId)).equals(copyOf(originalBytes))).toBe(true);
+    // The file named no copy for others: the maker made the bytes from the file's own, and they were stored in the copies alone.
+    expect(makerCalls.map((call) => call.fileId).sort()).toEqual([file.id, preview.id].sort());
+    expect((await fileRowsInScope(owner.id)).length).toEqual(ownersRowsBefore - 2);
+    // The storing the write would have started finds nothing owed.
+    await storeWhatWasHeld();
+    expect(driver.store.get(copyId)!.equals(copyOf(originalBytes))).toBe(true);
+  });
+
+  it('asked twice by one user, a file has one copy; and a copy of a copy whose bytes are still owed is made from the file that one was made from', async () => {
+    const file = await createOwnerFile('asked-twice.jpg', 'image/jpeg');
+    reachableFileIds.add(file.id);
+    holdTheStoring();
+
+    const first = (await copyAs(recipient, [file.id])).get(file.id)!;
+    const second = (await copyAs(recipient, [file.id, file.id])).get(file.id)!;
+
+    expect(second).toEqual(first);
+    expect(
+      (await fileRowsInScope(recipient.id)).filter((row) => row.copiedFrom === file.id).map((row) => row.id)
+    ).toEqual([first]);
+
+    // A reader of the recipient's copies the recipient's copy while its bytes are still owed.
+    reachableFileIds.add(first);
+    const readers = (await copyAs(reader, [first])).get(first)!;
+    expect((await rowAsSystem(readers))!.copiedFrom).toEqual(file.id);
+    // Asked again for the recipient's copy, the reader is answered with the copy they hold of the file it was made from.
+    expect((await copyAs(reader, [first])).get(first)).toEqual(readers);
+    expect((await fileRowsInScope(reader.id)).filter((row) => row.name === 'asked-twice.jpg')).toHaveLength(1);
+    expect((await bytesAs(reader, readers)).equals(copyOf(originalBytes))).toBe(true);
+    await storeWhatWasHeld();
+  });
+
+  it('a user’s copy still answers for a file after that file is gone, and answers no other user', async () => {
+    const file = await createOwnerFile('remembered.jpg', 'image/jpeg');
+    reachableFileIds.add(file.id);
+    const copyId = (await copyAs(recipient, [file.id])).get(file.id)!;
+    await theStoringEnds();
+    testEnv.actAs(owner);
+    await new FileStorage().deleteFile(file.id);
+    expect(await rowAsSystem(file.id)).toBeUndefined();
+    const recipientsRows = (await fileRowsInScope(recipient.id)).length;
+    const readersRows = (await fileRowsInScope(reader.id)).length;
+
+    const asTheRecipient = await copyAs(recipient, [file.id]);
+    const remembered = await new FileStorage().ownCopiesOf([file.id]);
+    const asAnother = await copyAs(reader, [file.id]);
+    const anothersMemory = await new FileStorage().ownCopiesOf([file.id]);
+
+    expect(Array.from(asTheRecipient.entries())).toEqual([[file.id, copyId]]);
+    expect(Array.from(remembered.entries())).toEqual([[file.id, copyId]]);
+    expect([asAnother.size, anothersMemory.size]).toEqual([0, 0]);
+    // Nothing was made for either ask.
+    expect((await fileRowsInScope(recipient.id)).length).toEqual(recipientsRows);
+    expect((await fileRowsInScope(reader.id)).length).toEqual(readersRows);
+  });
+
+  it('a copy whose file the maker still refuses a day after the copy was made is given up: it reads as a file that is not there, and the sweep does not read it again', async () => {
+    const file = await createOwnerFile('refused-for-a-day.jpg', 'image/jpeg');
+    reachableFileIds.add(file.id);
+    makerFails = true;
+    const copyId = (await copyAs(recipient, [file.id])).get(file.id)!;
+    await theStoringEnds();
+    // The write's own storing was refused, and so is the sweep's first round: the copy stays owed.
+    await sweepAt(periodsOn(1));
+    expect(moment.isMoment((await rowAsSystem(copyId))!.bytesNextTry)).toBe(true);
+    const makerCallsWhileOwed = makerCalls.length;
+    expect(makerCallsWhileOwed).toBeGreaterThanOrEqual(2);
+
+    // A day and an hour after the copy was made, the maker still refuses.
+    await sweepAt(moment().add(25, 'hours'));
+
+    const givenUp = (await rowAsSystem(copyId))!;
+    expect(givenUp.bytesNextTry ?? null).toBeNull();
+    expect(driver.store.has(copyId)).toBe(false);
+    testEnv.actAs(recipient);
+    const routed = await invokeRoute(copyId);
+    expect([routed.statusCode, routed.body]).toEqual([404, 'File not found']);
+    // A later round asks nothing of it, though the maker would now make the copy.
+    const makerCallsAtTheGiveUp = makerCalls.length;
+    makerFails = false;
+    await sweepAt(moment().add(50, 'hours'));
+    expect(makerCalls.length).toEqual(makerCallsAtTheGiveUp);
+    expect(driver.store.has(copyId)).toBe(false);
   });
 });

@@ -1,4 +1,5 @@
 import { QueryBuilder, QueryBuilderFactory, Reference, Table, TableWatcher, getDb, getDbAsSystem } from '@proteinjs/db';
+import { SourceRepository } from '@proteinjs/reflection';
 import { getScopedDb, getScopedDbAsSystem, getScopedTables, ScopedRecord, User } from '@proteinjs/user';
 import moment from 'moment';
 import { File, FileTable } from '../src/tables/FileTable';
@@ -8,6 +9,7 @@ import { FileStorageDriver } from '../src/FileStorageDriver';
 import { FileStorageError } from '../src/FileStorageError';
 import { DbFileStorageDriver } from '../src/DbFileStorageDriver';
 import { OwedByteDeletes } from '../src/OwedByteDeletes';
+import { OwedByteDeleteSweep } from '../src/OwedByteDeleteSweep';
 import { FileTestEnvironment } from './FileTestEnvironment';
 
 /**
@@ -19,8 +21,11 @@ class TestMemoryFileStorageDriver implements FileStorageDriver {
   readonly store = new Map<string, string>();
   /** Decides whether a `deleteFile` call fails, as a store that cannot be reached would. Unset, none does. */
   failDelete?: (fileId: string) => boolean;
+  /** What a case has happen while the store is storing a file's bytes, before they land. Unset, nothing. */
+  beforeTheBytesLand?: (file: File) => Promise<void>;
 
   async createFile(file: File, fileData: string): Promise<void> {
+    await this.beforeTheBytesLand?.(file);
     this.store.set(file.id, fileData);
   }
 
@@ -73,6 +78,14 @@ class StandInFileWatcher implements TableWatcher<File> {
 
 /** What a case reaches of the library's watcher beyond its hooks, through a typed cast on the suite's instance. */
 type FileStorageTableWatcherInternals = { derivedFilesPerDelete: number };
+/**
+ * What a case reaches of the storing of a copy's owed bytes, through a typed cast: the start a write
+ * makes once it is durable, the storing those starts wait behind, and one round of the clock.
+ */
+type FileStorageInternals = { startStoring(copyIds: string[]): void };
+type FileStorageStatics = { firstStorings: Promise<void> };
+type OwedByteDeleteSweepInternals = { round(): Promise<void> };
+type SourceRepositoryInternals = { objectCache: Record<string, unknown[]> };
 
 /** What is left of a file: whether its row stands and whether its bytes are stored. */
 type LeftOfAFile = { row: boolean; bytes: boolean };
@@ -486,6 +499,125 @@ describe('FileStorage.deleteFile', () => {
     expect(await system.query(tables.OwedByteDelete, { id: row.id })).toHaveLength(1);
     expect(await system.update(tables.OwedByteDelete, later, { id: row.id })).toBe(1);
     expect(await system.delete(tables.OwedByteDelete, { id: row.id })).toBe(1);
+  });
+
+  describe('a copy of another user’s file, whose bytes are stored after the write that made it', () => {
+    let copier: User;
+    /** The copies of each write whose storing a case held back, in the order the writes became durable. */
+    let held: string[][] = [];
+    let startOfStoring: jest.SpyInstance | undefined;
+    const startStoring = (FileStorage.prototype as unknown as FileStorageInternals).startStoring;
+    const resolvers = () =>
+      (SourceRepository.get() as unknown as SourceRepositoryInternals).objectCache[
+        '@proteinjs/db-file/FileReachabilityResolver'
+      ];
+
+    /** Holds back the storing every write starts once it is durable: the copies made from here on stay owed their bytes. */
+    const holdTheStoring = () => {
+      held = [];
+      startOfStoring = jest
+        .spyOn(FileStorage.prototype as unknown as FileStorageInternals, 'startStoring')
+        .mockImplementation((copyIds: string[]) => {
+          held.push(copyIds);
+        });
+    };
+    /** Every storing the writes of this process have started has ended. */
+    const theStoringEnds = () => (FileStorage as unknown as FileStorageStatics).firstStorings;
+    /** Starts the storing that was held back, as the writes would have, and waits for its end. */
+    const storeWhatWasHeld = async () => {
+      for (const copyIds of held.splice(0)) {
+        startStoring.call(new FileStorage(), copyIds);
+      }
+      await theStoringEnds();
+    };
+    /** A file of the owner's, its bytes as the driver contract carries them (base64), so a copy of them reads back the same. */
+    const aFileToCopy = (name: string) =>
+      new FileStorage().createFile(
+        { name, type: 'image/png', size: 24 } as Omit<File, keyof ScopedRecord>,
+        Buffer.from(`the bytes of ${name}`).toString('base64')
+      );
+    /** A file of the owner's and the copier's own copy of it, its bytes still owed. */
+    const anOwedCopy = async (name: string): Promise<{ file: File; copy: File }> => {
+      const file = await aFileToCopy(name);
+      holdTheStoring();
+      const copyId = (await actingAs(copier, () => new FileStorage().copyForCaller([file.id]))).get(file.id)!;
+      return { file, copy: (await getDbAsSystem().get(tables.File, { id: copyId }))! };
+    };
+
+    beforeAll(async () => {
+      copier = await testEnv.createUser({ name: 'A user who copies', email: 'copier@test.local' });
+      // Every user can read every file through a row: the suite is about what a copy leaves, not about who may make one.
+      resolvers().push({ canReadViaReference: async () => true });
+    });
+
+    afterAll(() => {
+      resolvers().pop();
+    });
+
+    afterEach(async () => {
+      startOfStoring?.mockRestore();
+      startOfStoring = undefined;
+      driver.beforeTheBytesLand = undefined;
+      await theStoringEnds();
+    });
+
+    it('a copy its user deletes while its bytes are being stored leaves no bytes behind', async () => {
+      const { copy } = await anOwedCopy('s.png');
+      // The copy's row is deleted after the store was asked for its bytes and before they land.
+      driver.beforeTheBytesLand = async (file) => {
+        if (file.id === copy.id) {
+          await actingAs(copier, () => new FileStorage().deleteFile(copy.id));
+        }
+      };
+
+      await storeWhatWasHeld();
+      const afterTheStoring = await leftOf(copy);
+      const owedAfterTheStoring = await owedFor(copy.id);
+      await sweepAfter(1);
+
+      // The bytes landed under an id with no row, and were written down as owed a delete, which the sweep finished.
+      expect(afterTheStoring).toEqual({ row: false, bytes: true });
+      expect(owedAfterTheStoring).toHaveLength(1);
+      expect(await leftOf(copy)).toEqual(GONE);
+      expect(await owedFor(copy.id)).toHaveLength(0);
+    });
+
+    it('a copy made in a transaction that rolls back leaves no row and no bytes', async () => {
+      const file = await aFileToCopy('t.png');
+      const rowsOfTheCopier = () => getDbAsSystem().query(tables.File, { scope: copier.id });
+      const rowsBefore = (await rowsOfTheCopier()).length;
+      const storedBefore = driver.store.size;
+
+      let copyId = '';
+      await expect(
+        actingAs(copier, () =>
+          getScopedDb().runTransaction(async () => {
+            copyId = (await new FileStorage().copyForCaller([file.id])).get(file.id)!;
+            // Whatever the copy started before its transaction ended has ended too.
+            await theStoringEnds();
+            throw new Error('A later write of the transaction failed');
+          })
+        )
+      ).rejects.toThrow('A later write of the transaction failed');
+      await theStoringEnds();
+
+      expect(copyId).toBeTruthy();
+      expect(await getDbAsSystem().get(tables.File, { id: copyId })).toBeUndefined();
+      expect((await rowsOfTheCopier()).length).toEqual(rowsBefore);
+      expect(driver.store.size).toEqual(storedBefore);
+    });
+
+    it('the clock’s round stores the bytes of a copy whose own write never stored them', async () => {
+      const { file, copy } = await anOwedCopy('u.png');
+      // The process that made the copy stopped before it stored the bytes, and a period has passed since.
+      await getDbAsSystem().update(tables.File, { id: copy.id, bytesNextTry: moment().subtract(1, 'minute') });
+
+      await testEnv.asNobody(() => (new OwedByteDeleteSweep() as unknown as OwedByteDeleteSweepInternals).round());
+
+      expect(await leftOf(copy)).toEqual(WHOLE);
+      expect(driver.store.get(copy.id)).toEqual(driver.store.get(file.id));
+      expect((await getDbAsSystem().get(tables.File, { id: copy.id }))!.bytesNextTry ?? null).toBeNull();
+    });
   });
 });
 

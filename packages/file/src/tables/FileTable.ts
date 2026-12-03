@@ -6,8 +6,11 @@ import {
   ReferenceColumn,
   Reference,
   DateColumn,
+  DateTimeColumn,
+  ColumnOptions,
 } from '@proteinjs/db';
 import { ScopedRecord, withScopedRecordColumns, createScopedIndex } from '@proteinjs/user';
+import moment from 'moment';
 import { FILE_VARIANT_KINDS, FileVariantKind } from '../FileVariantMaker';
 
 const FILE_TABLE_NAME = 'file';
@@ -126,6 +129,28 @@ export interface File extends ScopedRecord {
    * labels a made file with what made it, without a join.
    */
   originModel?: string;
+  /**
+   * For a file that is a user's own copy of another user's file (`FileStorage.copyForCaller`): the
+   * id of the file its bytes come from. A plain id, not a reference: the row keeps it after that
+   * file is deleted, and nothing cascades from it. It is what remembers that its user already holds
+   * a copy of that file, so the same file asked for again is answered with this one, and nothing is
+   * read of the file it was made from. Emptied when its user writes new bytes to it
+   * (`FileStorage.updateFileData`): it is then a file of its own. Absent on every other file.
+   *
+   * Written by the library as the system and by nothing else ({@link FileTable.writtenByTheLibraryAlone}).
+   */
+  copiedFrom?: string | null;
+  /**
+   * Set while the bytes of a copy (`copiedFrom`) are still owed: the row stands, and no bytes are
+   * stored under its own id yet. The date is when the sweep may next try to store them
+   * (`FileStorage.finishCopiesDue`). While it is set, every door serves the bytes anyone but the
+   * owner is served of the file the copy was made from, whoever asks. Empty on every other file,
+   * once the bytes are stored, and once the copy is given up: a copy that is given up keeps its row
+   * and has no bytes, and reads as any row whose bytes are missing does.
+   *
+   * Written by the library as the system and by nothing else ({@link FileTable.writtenByTheLibraryAlone}).
+   */
+  bytesNextTry?: moment.Moment | null;
 }
 
 export class FileTable extends Table<File> {
@@ -224,13 +249,40 @@ export class FileTable extends Table<File> {
     contentHash: new StringColumn('content_hash', {}, 64),
     origin: new StringColumn('origin', undefined, 50),
     originModel: new StringColumn('origin_model', undefined, 200),
+    // The file a copy's bytes come from: a plain id that outlives that file's row, as wide as an id.
+    copiedFrom: new StringColumn('copied_from', FileTable.writtenByTheLibraryAlone(), 36),
+    bytesNextTry: new DateTimeColumn('bytes_next_try', FileTable.writtenByTheLibraryAlone()),
   });
-  // Dedup lookup path: find the caller's existing copy of these bytes (content_hash is only
-  // ever queried per-user — createScopedIndex prefixes the scope column).
-  public indexes = [createScopedIndex<File>({ columns: ['contentHash'], name: 'file_content_hash_idx' })];
+  public indexes: Table<File>['indexes'] = [
+    // Dedup lookup path: find the caller's existing copy of these bytes (content_hash is only
+    // ever queried per-user — createScopedIndex prefixes the scope column).
+    createScopedIndex<File>({ columns: ['contentHash'], name: 'file_content_hash_idx' }),
+    // The copies made from a file, read by that file's id alone: a user's own copies of it, and,
+    // when it is deleted, the copies of any user that are still owed their bytes.
+    { columns: ['copiedFrom'], name: 'file_copied_from_idx' },
+    // The sweep reads the copies whose bytes are due by the date alone.
+    { columns: ['bytesNextTry'], name: 'file_bytes_next_try_idx' },
+  ];
   // No cascadeDeleteReferences for FileData: byte cleanup (FileData rows included) is owned by
   // FileStorageDriver.deleteFile, invoked for every file-row delete by FileStorageTableWatcher.
   // No deleteRowsOlderThan, ever: a file's rows are never removed by age. The database deletes such
   // a row itself and no watcher is told, so the row's stored bytes and its derived Files would be
   // left; and with no column here that cascades, nothing at table load refuses the declaration.
+
+  /**
+   * The options of a column that the library alone writes, as the system (`copiedFrom`,
+   * `bytesNextTry`): the three options the `scope` column of a scoped record carries. A write that
+   * is not made as the system has the column forced empty at an insert, whatever the insert holds
+   * for it, and stripped from the payload of an update. Both are done where the write runs, on the
+   * server, so they hold for every way a user's write arrives: the file service's create and its
+   * update, and an insert or an update of the table itself. A write made as the system sets the
+   * column as it says, and one that says nothing stores it empty.
+   */
+  private static writtenByTheLibraryAlone(): ColumnOptions {
+    return {
+      defaultValue: async () => null,
+      forceDefaultValue: (runAsSystem) => !runAsSystem,
+      immutable: (runAsSystem) => !runAsSystem,
+    };
+  }
 }

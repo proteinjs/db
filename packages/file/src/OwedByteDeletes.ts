@@ -33,9 +33,10 @@ export class OwedByteDeletes {
   /**
    * The age from which a row is old. An old row whose file's row still stands is dropped: after a
    * day no delete is still between its owed row and its statement. An old row the store still
-   * refuses is due once a day.
+   * refuses is due once a day. The library's one length for "this has been tried long enough":
+   * `FileStorage` reads it for a copy whose bytes are still owed.
    */
-  private static readonly OLD_AFTER_HOURS = 24;
+  static readonly OLD_AFTER_HOURS = 24;
   /** The most rows or files one statement of a round names: a large backlog is many small writes. */
   private static readonly ROWS_PER_STATEMENT = 500;
 
@@ -58,6 +59,17 @@ export class OwedByteDeletes {
       tables.OwedByteDelete,
       fileIds.map((file) => ({ file, nextAsk }))
     );
+  }
+
+  /**
+   * Whether a byte delete is still owed for this file: an owed row of it stands. Every delete of a
+   * file's row writes one before its statement and drops it at the end of the step that follows
+   * the durable delete (`settle`), so for a file whose row is gone this says that step is not over:
+   * it is running, or it never ran and the sweep has not yet finished what it left. Read by the
+   * index on the file.
+   */
+  async owes(fileId: string): Promise<boolean> {
+    return (await getDbAsSystem().query(tables.OwedByteDelete, { file: fileId })).length > 0;
   }
 
   /**
