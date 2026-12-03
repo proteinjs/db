@@ -896,7 +896,7 @@ describe('a copy of the caller’s own of a file they can read', () => {
     expect(driver.store.get(copyId)!.equals(copyOf(originalBytes))).toBe(true);
   });
 
-  it('asked twice by one user, a file has one copy; and a copy of a copy whose bytes are still owed is made from the file that one was made from', async () => {
+  it('asked twice by one user, a file has one copy; and a copy of a copy whose bytes are still owed is made from the file that one was made from, or not at all where that file is gone', async () => {
     const file = await createOwnerFile('asked-twice.jpg', 'image/jpeg');
     reachableFileIds.add(file.id);
     holdTheStoring();
@@ -917,7 +917,32 @@ describe('a copy of the caller’s own of a file they can read', () => {
     expect((await copyAs(reader, [first])).get(first)).toEqual(readers);
     expect((await fileRowsInScope(reader.id)).filter((row) => row.name === 'asked-twice.jpg')).toHaveLength(1);
     expect((await bytesAs(reader, readers)).equals(copyOf(originalBytes))).toBe(true);
+
+    // THE FILE A STILL-OWED COPY WAS MADE FROM IS GONE, and the step that follows its delete has not finished that
+    // copy, as while that step is still running. A copy of the copy would be recorded as made from a file with no
+    // row, which nothing could ever store. It is not made: the asked copy is left out and nothing is written.
+    testEnv.actAs(owner);
+    const gone = await createOwnerFile('gone-under-an-owed-copy.jpg', 'image/jpeg');
+    reachableFileIds.add(gone.id);
+    const stillOwed = (await copyAs(recipient, [gone.id])).get(gone.id)!;
+    const theDeletesStep = jest.spyOn(FileStorage.prototype, 'finishCopiesOwedFrom').mockResolvedValue(undefined);
+    try {
+      testEnv.actAs(owner);
+      await new FileStorage().deleteFile(gone.id);
+    } finally {
+      theDeletesStep.mockRestore();
+    }
+    expect(await rowAsSystem(gone.id)).toBeUndefined();
+    expect(moment.isMoment((await rowAsSystem(stillOwed))!.bytesNextTry)).toBe(true);
+    reachableFileIds.add(stillOwed);
+    const readersRows = (await fileRowsInScope(reader.id)).length;
+    expect((await copyAs(reader, [stillOwed])).size).toEqual(0);
+    expect((await fileRowsInScope(reader.id)).length).toEqual(readersRows);
+
     await storeWhatWasHeld();
+    // The sweep's next round finds that file gone and its delete over, and gives the owed copy up: nothing is left owed.
+    await sweepAt(periodsOn(1));
+    expect((await rowAsSystem(stillOwed))!.bytesNextTry ?? null).toBeNull();
   });
 
   it('a user’s copy still answers for a file after that file is gone, and answers no other user', async () => {
@@ -944,7 +969,7 @@ describe('a copy of the caller’s own of a file they can read', () => {
     expect((await fileRowsInScope(reader.id)).length).toEqual(readersRows);
   });
 
-  it('a copy whose file the maker still refuses a day after the copy was made is given up: it reads as a file that is not there, and the sweep does not read it again', async () => {
+  it('a copy whose file the maker still refuses a day after the copy was made is given up: it reads as a file that is not there, the sweep does not read it again, and it no longer answers as its user’s copy of that file', async () => {
     const file = await createOwnerFile('refused-for-a-day.jpg', 'image/jpeg');
     reachableFileIds.add(file.id);
     makerFails = true;
@@ -971,5 +996,13 @@ describe('a copy of the caller’s own of a file they can read', () => {
     await sweepAt(moment().add(50, 'hours'));
     expect(makerCalls.length).toEqual(makerCallsAtTheGiveUp);
     expect(driver.store.has(copyId)).toBe(false);
+
+    // ASKED AGAIN AFTER THE GIVE-UP, the maker now willing. The row that was given up holds no bytes and answers for
+    // no file, so the file is put to its user's read again: a new copy is made of it, and its bytes are stored.
+    const again = (await copyAs(recipient, [file.id])).get(file.id)!;
+    await theStoringEnds();
+    expect(again).not.toEqual(copyId);
+    expect(driver.store.get(again)!.equals(copyOf(originalBytes))).toBe(true);
+    expect((await rowAsSystem(again))!.bytesNextTry ?? null).toBeNull();
   });
 });

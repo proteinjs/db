@@ -339,7 +339,9 @@ export class FileStorage implements FileStorageService {
    * are owed. Until they are stored every door serves the copy through the file it was made from
    * ({@link servedFileId}), so the copy can be shown from the moment its row is committed. A copy
    * of a file whose own bytes are still owed is made from the file that one was made from, so no
-   * file is ever served through two.
+   * file is ever served through two. That file's row is read in this same decision: where it is
+   * gone, its delete is finishing the copies owed from it without this one, so no copy is made
+   * and the asked file is left out. The caller still reads it where it is, and can ask again.
    *
    * WHEN THE BYTES ARE STORED. Inside a transaction the rows ride it: they commit with whatever
    * names them, or not at all. Once the write is durable, the storing is started and not waited
@@ -397,8 +399,9 @@ export class FileStorage implements FileStorageService {
    * them ({@link copyForCaller}), read in the caller's own scope by the id of the file each was
    * made from (server-only; not part of the browser-facing `FileStorageService`). It reads nothing
    * of the files asked about, makes nothing, and takes no user: the caller is the user in the
-   * session. A copy keeps answering after the file it was made from is deleted, and stops once its
-   * user writes new bytes to it. Where the caller holds more than one copy of a file, the oldest.
+   * session. A copy keeps answering after the file it was made from is deleted. It stops once its
+   * user writes new bytes to it, and once it is given up ({@link giveUp}): a row with no bytes
+   * answers for no file. Where the caller holds more than one copy of a file, the oldest.
    * @returns The id of the caller's copy, keyed by the id of the file it was made from. A file the
    *          caller holds no copy of has no entry.
    */
@@ -686,13 +689,8 @@ export class FileStorage implements FileStorageService {
     // As system, in the OWNER's scope: the copy is the owner's file (their storage, their purge).
     const system = getDbAsSystem();
     const copy = await system.insert(tables.File, {
-      name: file.name,
-      type: file.type,
+      ...this.sameFileAs(file),
       size: copyBytes.length,
-      ...(file.width !== undefined && file.width !== null ? { width: file.width } : {}),
-      ...(file.height !== undefined && file.height !== null ? { height: file.height } : {}),
-      ...(file.durationMs !== undefined && file.durationMs !== null ? { durationMs: file.durationMs } : {}),
-      ...this.carriedFrom(file),
       scope: file.scope,
     });
     await driver.createFile(copy, copyBytes.toString('base64'));
@@ -890,13 +888,28 @@ export class FileStorage implements FileStorageService {
       }
     }
 
+    // A COPY OF A COPY WHOSE OWN BYTES ARE STILL OWED is recorded as made from the file that copy
+    // was made from ({@link madeFrom}), and this decision has read no row of that file. It is read
+    // here, as system, inside the write's own transaction where there is one, as the row of a file
+    // that is copied directly was read: so the database orders this write against a delete of that
+    // file. Where its row is gone, the step that follows its delete has already read the copies
+    // owed from it, without this one, and nothing could ever store the new copy. It is not made.
+    const madeFromAnother: string[] = [];
+    named.forEach((file) => {
+      if (this.madeFrom(file) !== file.id) {
+        madeFromAnother.push(this.madeFrom(file));
+      }
+    });
+    const standing = new Set((await this.rowsAsSystem(madeFromAnother)).map((row) => row.id));
+    const canBeStored = (file: File) => this.madeFrom(file) === file.id || standing.has(this.madeFrom(file));
+
     // A copy's bytes are first due one sweep period on: the sweep never tries a copy its own write is still storing.
     const firstTry = moment().add(OwedByteDeletes.SWEEP_PERIOD_MINUTES, 'minutes');
     const copyWithWhatItNames = async (file: File): Promise<void> => {
       const copy = await this.rowOfANewCopy(file, caller, firstTry);
       for (const kind of FILE_VARIANT_KINDS) {
         const variant = named.get(file[kind]?._id ?? '');
-        if (!variant || variant.id === file.id) {
+        if (!variant || variant.id === file.id || !canBeStored(variant)) {
           continue;
         }
         const variantCopy = await this.rowOfANewCopy(variant, caller, firstTry);
@@ -916,12 +929,12 @@ export class FileStorage implements FileStorageService {
     // The files no file of the list names first, each with what it names; then whatever that left unanswered.
     const namedByAFileOfTheList = new Set(namedIds);
     for (const file of files) {
-      if (!namedByAFileOfTheList.has(file.id)) {
+      if (!namedByAFileOfTheList.has(file.id) && canBeStored(file)) {
         await copyWithWhatItNames(file);
       }
     }
     for (const file of files) {
-      if (!copyOf.has(file.id)) {
+      if (!copyOf.has(file.id) && canBeStored(file)) {
         await copyWithWhatItNames(file);
       }
     }
@@ -942,17 +955,40 @@ export class FileStorage implements FileStorageService {
     }
     return {
       id: await newId(tables.File, {}),
+      ...this.sameFileAs(file),
+      size: file.size,
+      copiedFrom: this.madeFrom(file),
+      bytesNextTry: firstTry,
+      scope: caller,
+    } as File;
+  }
+
+  /**
+   * The file a new copy of `file` is recorded as made from, the file its bytes will come from:
+   * `file` itself, or, where `file` is a copy whose own bytes are still owed, the file that one
+   * was made from, so no file is ever served through two.
+   */
+  private madeFrom(file: File): string {
+    return file.bytesNextTry && file.copiedFrom ? file.copiedFrom : file.id;
+  }
+
+  /**
+   * What a row that is the same file as `file` to whoever is served it says of that file: its
+   * name, its type, its dimensions and its duration, and what every derived File carries
+   * ({@link carriedFrom}). The copy for others ({@link makeCopyForOthers}) and a user's own copy
+   * ({@link rowOfANewCopy}) are both such rows, so both spread this and add only their own columns:
+   * their size, their scope, and for a copy whose bytes are owed its two columns. A column added
+   * here reaches both. A variant is not such a row: its type and its dimensions are its maker's.
+   */
+  private sameFileAs(file: File): Pick<File, 'name' | 'type'> & Partial<File> {
+    return {
       name: file.name,
       type: file.type,
-      size: file.size,
       ...(file.width !== undefined && file.width !== null ? { width: file.width } : {}),
       ...(file.height !== undefined && file.height !== null ? { height: file.height } : {}),
       ...(file.durationMs !== undefined && file.durationMs !== null ? { durationMs: file.durationMs } : {}),
       ...this.carriedFrom(file),
-      copiedFrom: file.bytesNextTry && file.copiedFrom ? file.copiedFrom : file.id,
-      bytesNextTry: firstTry,
-      scope: caller,
-    } as File;
+    };
   }
 
   /**
@@ -1006,8 +1042,9 @@ export class FileStorage implements FileStorageService {
    * that of the bytes it now holds; where it is gone (its user deleted it while its bytes were
    * being stored), the bytes just stored are written down as owed a delete (`OwedByteDeletes`).
    *
-   * WHEN A COPY IS GIVEN UP: its date is emptied and no bytes are stored. The row stays and reads
-   * as any row whose bytes are missing. Three cases, and each try reads the ones it can meet:
+   * WHEN A COPY IS GIVEN UP ({@link giveUp}): its date is emptied and no bytes are stored. The row
+   * stays, reads as any row whose bytes are missing, and no longer answers as its user's copy of
+   * the file it was made from. Three cases, and each try reads the ones it can meet:
    * - AT THE DELETE of the file it was made from, any failure: once that step is over the file has
    *   no row and no bytes, so nothing can store the copy later.
    * - AT THE SWEEP, the file it was made from has no row and its delete is over (nothing is owed a
@@ -1080,11 +1117,19 @@ export class FileStorage implements FileStorageService {
     }
   }
 
-  /** Gives a copy up: its date is emptied where it is still set, and nothing else of the row changes. */
+  /**
+   * Gives a copy up, where its date is still set: the date is emptied, and with it what the copy
+   * was made from. A row that holds no bytes must answer for no file: left naming the file it was
+   * made from, it would go on answering as its user's copy of that file ({@link ownCopiesOf}), so
+   * every later ask for that file would be given the row with no bytes, also once the file can be
+   * served again. With both emptied the next ask is put to the caller's read again, and a copy is
+   * made anew. What that costs: a file that still cannot be served is tried for a day again at
+   * each later ask, and each such ask leaves one more row with no bytes.
+   */
   private async giveUp(copy: File): Promise<void> {
     await getDbAsSystem<File>().update(
       tables.File,
-      { bytesNextTry: null },
+      { bytesNextTry: null, copiedFrom: null },
       new QueryBuilderFactory()
         .getQueryBuilder(tables.File)
         .condition({ field: 'id', operator: '=', value: copy.id })

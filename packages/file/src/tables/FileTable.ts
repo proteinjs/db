@@ -135,7 +135,9 @@ export interface File extends ScopedRecord {
    * file is deleted, and nothing cascades from it. It is what remembers that its user already holds
    * a copy of that file, so the same file asked for again is answered with this one, and nothing is
    * read of the file it was made from. Emptied when its user writes new bytes to it
-   * (`FileStorage.updateFileData`): it is then a file of its own. Absent on every other file.
+   * (`FileStorage.updateFileData`): it is then a file of its own. Emptied too when the copy is given
+   * up: a row that holds no bytes answers for no file, so the same file asked for again is put to
+   * its user's read again. Absent on every other file.
    *
    * Written by the library as the system and by nothing else ({@link FileTable.writtenByTheLibraryAlone}).
    */
@@ -146,7 +148,8 @@ export interface File extends ScopedRecord {
    * (`FileStorage.finishCopiesDue`). While it is set, every door serves the bytes anyone but the
    * owner is served of the file the copy was made from, whoever asks. Empty on every other file,
    * once the bytes are stored, and once the copy is given up: a copy that is given up keeps its row
-   * and has no bytes, and reads as any row whose bytes are missing does.
+   * and has no bytes, reads as any row whose bytes are missing does, and no longer says what it was
+   * made from (`copiedFrom`).
    *
    * Written by the library as the system and by nothing else ({@link FileTable.writtenByTheLibraryAlone}).
    */

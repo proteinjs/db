@@ -26,8 +26,16 @@ import { OwedByteDeletes } from './OwedByteDeletes';
  * through the file it was made from. A delete that lands in that time would leave the copy with
  * no bytes for good. So this step first stores the bytes of every such copy, as the system and
  * whoever's the copy is, from what the deleted rows name, which is all still stored at this
- * point. It costs one read by an index at each delete of file rows. Nothing is held back from any
- * delete for it, and a copy the step cannot finish is given up.
+ * point. It costs one read by an index at each delete of file rows. The rows' delete is durable
+ * before this step and is never undone or refused for it, and a copy the step cannot finish is
+ * given up.
+ *
+ * WHAT WAITS FOR IT IS THE DELETE'S ANSWER. The delete's caller awaits this step, as it always
+ * awaited the step that follows a durable delete. So a delete of file rows is answered only once
+ * the bytes of every copy still owed from those files are stored, one copy after another: for
+ * each a read of the store, the maker where the deleted row names no copy for others yet, a write
+ * to the store and one transaction. In a run where nothing failed a copy is owed for the moments
+ * after it is made; after a process that stopped while storing, until the sweep's next round.
  *
  * THEN THE DERIVED FILES GO (`deleteDerivedFiles`): the Files the deleted rows name in the
  * table's derived file columns, deleted through the Db the step is handed. Each such delete is an
