@@ -198,6 +198,59 @@ describe('GET /file/:id/bytes — the same-origin bytes door', () => {
     expect(response.headers['cache-control']).not.toContain('public');
   });
 
+  it('sends a picture, a film or a sound under its own type, to be drawn or played, and says how the bytes are to be taken', async () => {
+    const drawn: [string, string][] = [
+      ['image/png', 'image/png'],
+      ['IMAGE/JPEG', 'image/jpeg'],
+      ['image/svg+xml', 'image/svg+xml'],
+      ['video/mp4; codecs="avc1.42E01E"', 'video/mp4'],
+      ['audio/mpeg', 'audio/mpeg'],
+    ];
+    for (const [stored, sent] of drawn) {
+      const file = await createOwnerFile('drawn', stored);
+
+      const response = await invokeBytes(file.id);
+
+      expect([stored, response.headers['content-type']]).toEqual([stored, sent]);
+      expect([stored, response.headers['content-disposition']]).toEqual([stored, 'inline; filename="drawn"']);
+      expect([stored, response.headers['x-content-type-options']]).toEqual([stored, 'nosniff']);
+      expect([stored, response.headers['content-security-policy']]).toEqual([
+        stored,
+        "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+      ]);
+      expect(Buffer.compare(response.body as Buffer, rawBytes)).toBe(0);
+    }
+  });
+
+  it('sends any other kind of file as a download under the generic type, whatever type its row carries', async () => {
+    const others = [
+      'text/html',
+      'TEXT/HTML; charset=utf-8',
+      'application/xhtml+xml',
+      'text/xml',
+      'application/pdf',
+      'text/plain',
+      'application/octet-stream',
+      'image',
+      'image/png<a>',
+    ];
+    for (const stored of others) {
+      const file = await createOwnerFile('kept', stored);
+
+      const response = await invokeBytes(file.id);
+
+      expect([stored, response.headers['content-type']]).toEqual([stored, 'application/octet-stream']);
+      expect([stored, response.headers['content-disposition']]).toEqual([stored, 'attachment; filename="kept"']);
+      expect([stored, response.headers['x-content-type-options']]).toEqual([stored, 'nosniff']);
+      expect([stored, response.headers['content-security-policy']]).toEqual([
+        stored,
+        "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+      ]);
+      // The bytes are the file's own either way: a page that reads them reads the same bytes.
+      expect(Buffer.compare(response.body as Buffer, rawBytes)).toBe(0);
+    }
+  });
+
   it('honors Range exactly as the proxy branch does (206 with the bytes asked)', async () => {
     const file = await createOwnerFile('clip.webm', 'video/webm');
 
