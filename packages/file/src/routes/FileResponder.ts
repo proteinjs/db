@@ -42,8 +42,9 @@ export const FILE_RESPONSE_CLIENT_CACHE_MAX_AGE_S = 300;
  * the browser may keep it privately (never a shared cache).
  *
  * WHICH bytes is `FileStorage`'s decision (`getSignedUrl` / `getFileData` substitute the copy
- * for others for anyone but the owner); the headers are the row's (its name and type). The
- * route decided existence and access before calling here (`FileStorage.getFile`).
+ * for others for anyone but the owner); the name is the row's, and the type the proxy shape sends
+ * is {@link sentAs}'s (a picture, a film or a sound under its own type; anything else a download).
+ * The route decided existence and access before calling here (`FileStorage.getFile`).
  */
 export class FileResponder {
   /** Serve `file` (a row the caller may read) to `response`; every failure shape mapped to its status. */
@@ -110,8 +111,11 @@ export class FileResponder {
   ): Promise<void> {
     const bytes = Buffer.from(await fileStorage.getFileData(file.id), 'base64');
     const safeFilename = encodeURIComponent(file.name);
-    response.setHeader('Content-Disposition', `inline; filename="${safeFilename}"`);
-    response.setHeader('Content-Type', file.type);
+    const sent = FileResponder.sentAs(file.type);
+    response.setHeader('Content-Disposition', `${sent.disposition}; filename="${safeFilename}"`);
+    response.setHeader('Content-Type', sent.type);
+    response.setHeader('X-Content-Type-Options', 'nosniff');
+    response.setHeader('Content-Security-Policy', FileResponder.A_FILE_OF_ITS_OWN);
     response.setHeader('Accept-Ranges', 'bytes');
     const range = resolveByteRange(request.headers?.range, bytes.length);
     if (range === 'unsatisfiable') {
@@ -126,4 +130,30 @@ export class FileResponder {
     }
     response.send(bytes);
   }
+
+  /**
+   * HOW A FILE'S BYTES GO OUT FROM THE APP'S OWN ADDRESS (the proxy shape, at every door). A picture, a film or a
+   * sound goes out under its own type, for a page to draw or play: the type's own name, lower case, with nothing
+   * after it. Any other kind of file goes out as a download under the generic type, whatever type its row carries:
+   * a row's type is what its maker said of the file, and it names how a page may draw the bytes only where they are
+   * a picture, a film or a sound. The bytes are the file's own either way, so a page that reads them reads the same
+   * bytes.
+   */
+  private static sentAs(type: string | undefined): { type: string; disposition: 'inline' | 'attachment' } {
+    const named = (type ?? '').split(';')[0].trim().toLowerCase();
+    return FileResponder.DRAWN_OR_PLAYED.test(named)
+      ? { type: named, disposition: 'inline' }
+      : { type: FileResponder.GENERIC_TYPE, disposition: 'attachment' };
+  }
+
+  /** A type a page draws or plays: a picture's, a film's or a sound's own name, and nothing else. */
+  private static readonly DRAWN_OR_PLAYED = /^(image|video|audio)\/[a-z0-9][a-z0-9.+-]*$/;
+  /** The type of a file that is only ever kept: the browser saves it and draws nothing of it. */
+  private static readonly GENERIC_TYPE = 'application/octet-stream';
+  /**
+   * What every answer of the proxy shape says beside its type: the browser takes the type as said
+   * (`X-Content-Type-Options: nosniff`, set where the type is), and the bytes are a file of their own, never a part
+   * of the page that asked for them.
+   */
+  private static readonly A_FILE_OF_ITS_OWN = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
 }
