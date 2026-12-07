@@ -43,6 +43,14 @@ import '../generated/test/index';
  * Releasing the competitor the moment the victim's first abort is observed lets the victim's retry
  * win (the success cases); holding it through a 1ms retry budget spends the budget on the first
  * attempt (the exhaustion cases).
+ *
+ * The WAIT between the attempts is the runner's to make and the driver's to name: where the
+ * backend named no retry delay on the abort (the emulator names none), the runner is shown the
+ * driver's own short one — a tenth of a second, doubling to one second — in place of its own
+ * 2^n seconds, and each such abort leaves one line at info (the attempt, the wait, the time so
+ * far, the statement's shape). How the transaction ENDS is untouched: held through a budget that
+ * fits a few attempts, it is re-run on those short waits and then fails exactly as it does on
+ * the 1ms budget — the runner's budget error, carrying the abort itself.
  */
 
 interface AbortRow extends Record {
@@ -70,8 +78,16 @@ const spannerConfig = {
 const spannerDriver = new SpannerDriver(spannerConfig, getTable);
 const competitorDriver = new SpannerDriver(spannerConfig, getTable);
 const budgetDriver = new SpannerDriver({ ...spannerConfig, transactionRetryTimeoutMs: 1 }, getTable);
+/** A budget the driver's first short waits fit inside (100–199 ms, then 200–299 ms), and the runner's own first wait (two seconds) does not. */
+const FEW_ATTEMPTS_BUDGET_MS = 600;
+const fewAttemptsDriver = new SpannerDriver(
+  { ...spannerConfig, transactionRetryTimeoutMs: FEW_ATTEMPTS_BUDGET_MS },
+  getTable
+);
 
-type DriverInternals = { logger: { error: (log: unknown) => void; debug: (log: unknown) => void } };
+type DriverInternals = {
+  logger: { error: (log: unknown) => void; info: (log: unknown) => void; debug: (log: unknown) => void };
+};
 type DriverStatics = { LIVENESS_MONITOR: { reportError: (error: unknown) => void } };
 type LogLine = { message: string; error?: unknown; obj?: any };
 const statics = SpannerDriver as unknown as DriverStatics;
@@ -102,10 +118,12 @@ describe('Retried aborts log at debug; the exhausted retry budget logs at error 
   const dropTable = getDropTestTable(spannerDriver);
   const db = new Db(spannerDriver, getTable, new TransactionContext());
   let errorLogSpy: jest.SpyInstance;
+  let infoLogSpy: jest.SpyInstance;
   let debugLogSpy: jest.SpyInstance;
   let reportErrorSpy: jest.SpyInstance;
   const spyOnVictim = (driver: SpannerDriver) => {
     errorLogSpy = jest.spyOn(loggerOf(driver), 'error').mockImplementation(() => undefined);
+    infoLogSpy = jest.spyOn(loggerOf(driver), 'info').mockImplementation(() => undefined);
     debugLogSpy = jest.spyOn(loggerOf(driver), 'debug').mockImplementation(() => undefined);
   };
 
@@ -160,6 +178,7 @@ describe('Retried aborts log at debug; the exhausted retry budget logs at error 
   }): Promise<{ mine: string; outcome: unknown; aborts: LogLine[] }> => {
     for (let attempt = 1; attempt <= 12; attempt++) {
       errorLogSpy?.mockRestore();
+      infoLogSpy?.mockRestore();
       debugLogSpy?.mockRestore();
       spyOnVictim(opts.victim);
       const mine = newId();
@@ -202,6 +221,9 @@ describe('Retried aborts log at debug; the exhausted retry budget logs at error 
     await SpannerEmulatorProvisioner.ensureProvisioned(spannerConfig);
     await spannerDriver.createDbIfNotExists();
     await spannerDriver.getTableManager().loadTable(table);
+    // The emulator aborts the competitor at times instead; its own retries say so at info on its
+    // own logger, which no case reads: kept off the run's output.
+    jest.spyOn(loggerOf(competitorDriver), 'info').mockImplementation(() => undefined);
   }, 60000);
 
   afterAll(async () => {
@@ -219,6 +241,7 @@ describe('Retried aborts log at debug; the exhausted retry budget logs at error 
 
   afterEach(() => {
     errorLogSpy?.mockRestore();
+    infoLogSpy?.mockRestore();
     debugLogSpy?.mockRestore();
     reportErrorSpy.mockRestore();
   });
@@ -273,23 +296,42 @@ describe('Retried aborts log at debug; the exhausted retry budget logs at error 
     expect(await namesOf([mine])).toEqual(['single']);
   }, 120000);
 
-  test('a multi-statement transaction that aborts past the retry budget fails once at error, with the last abort as its cause; the retried attempt stays at debug', async () => {
+  test('a multi-statement transaction still aborted when its retry budget is spent was re-run on the driver`s short waits inside it, each abort a line at info, and then fails as it always did: once at error, with the last abort as its cause', async () => {
     const { mine, outcome, aborts } = await contendUntilAborted({
-      victim: budgetDriver,
+      victim: fewAttemptsDriver,
       release: 'never',
       premiseOutcome: budgetError,
-      fire: (id) => settle(budgetDriver.runTransaction((tx) => budgetDriver.runDml(insertRow(id, 'mine'), tx))),
+      fire: (id) =>
+        settle(fewAttemptsDriver.runTransaction((tx) => fewAttemptsDriver.runDml(insertRow(id, 'mine'), tx))),
     });
 
-    // The throw is the runner's own budget error (code 4), carrying the abort (code 10) that ended
-    // the last attempt.
+    // The throw is the runner's own budget error (code 4), carrying the abort ITSELF (code 10) that
+    // ended the last attempt — never what the runner was shown in the abort's place.
     const failure = outcome as { code?: number; errors?: unknown[] };
     expect(failure.code).toBe(4);
     expect(failure.errors?.[0]).toBeInstanceOf(SpannerOperationError);
     expect((failure.errors?.[0] as SpannerOperationError).code).toBe(10);
-    // The one attempt's abort logged at debug; the budget's exhaustion is the ONE error line.
-    expect(aborts).toHaveLength(1);
+    // More than one attempt fit the budget: the waits between them were the driver's short ones,
+    // where the runner's own first wait alone is two seconds. Each abort logged at debug.
+    expect(aborts.length).toBeGreaterThanOrEqual(2);
     assertRetriedAbortsAtDebug(aborts);
+    // Each abort left its line at info — the attempt, the driver's wait for that attempt (the
+    // ladder's step plus up to a tenth of a second), the time so far, the statement's shape — and
+    // nothing else: nothing of the write.
+    const retries = lines(infoLogSpy, 'Transaction aborted and retried: spanner transaction');
+    expect(retries).toHaveLength(aborts.length);
+    retries.forEach((retry, index) => {
+      const step = Math.min(100 * 2 ** index, 1_000);
+      expect(retry.obj).toEqual({
+        attempt: index + 1,
+        delayMs: expect.any(Number),
+        elapsedMs: expect.any(Number),
+        statement: { operation: 'INSERT', table: table.name },
+      });
+      expect(retry.obj.delayMs).toBeGreaterThanOrEqual(step);
+      expect(retry.obj.delayMs).toBeLessThan(step + 100);
+    });
+    // The budget's exhaustion is the ONE error line, as before.
     expect(failureLines(errorLogSpy)).toHaveLength(0);
     const budgetLines = lines(errorLogSpy, 'Transaction retry budget exhausted: spanner transaction');
     expect(budgetLines).toHaveLength(1);
@@ -297,8 +339,8 @@ describe('Retried aborts log at debug; the exhausted retry budget logs at error 
     expect(budgetLines[0].error).toBe(outcome);
     expect(budgetLines[0].obj).toEqual(
       expect.objectContaining({
-        attempts: 1,
-        budgetMs: 1,
+        attempts: aborts.length,
+        budgetMs: FEW_ATTEMPTS_BUDGET_MS,
         statement: { operation: 'INSERT', table: table.name },
         cause: expect.objectContaining({ code: 10, status: 'ABORTED' }),
       })

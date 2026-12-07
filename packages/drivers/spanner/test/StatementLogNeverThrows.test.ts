@@ -355,7 +355,7 @@ describe('writing a statement line never changes what the driver throws, or whet
     expect(written.map((log) => log.message)).toEqual(['Executing query', FIXED_LINE, 'Query executed']);
   });
 
-  test('a retried abort, the writer throwing on its line: the runner still sees the typed ABORTED it retries on', async () => {
+  test('a retried abort, the writer throwing on its line: the runner still sees the ABORTED it retries on, the typed abort in it', async () => {
     const aborted = vendor(10, '10 ABORTED: Transaction was aborted.');
     const transaction = {
       batchUpdate: () => Promise.reject(aborted),
@@ -374,9 +374,13 @@ describe('writing a statement line never changes what the driver throws, or whet
     await settle(() => driverWhoseWriterThrows(onStatementLines).runDml(dml));
 
     expect(seenByTheRunner).toHaveLength(1);
-    expect(seenByTheRunner[0]).toBeInstanceOf(SpannerOperationError);
-    expect((seenByTheRunner[0] as any).cause).toBe(aborted);
-    expect((seenByTheRunner[0] as any).code).toBe(10);
+    // The backend named no retry delay on this abort: the runner is shown the abort's code with the
+    // driver's short delay, in the typed abort's place — and the typed abort is what it carries.
+    const shown = seenByTheRunner[0] as { code?: number; abort?: any };
+    expect(shown.code).toBe(10);
+    expect(shown.abort).toBeInstanceOf(SpannerOperationError);
+    expect(shown.abort.cause).toBe(aborted);
+    expect(shown.abort.code).toBe(10);
     expect(written.map((log) => log.message)).toContain(
       'Transaction aborted at dml; the transaction runner retries it'
     );

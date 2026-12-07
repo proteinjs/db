@@ -24,9 +24,11 @@ import '../generated/test/index';
  * any second read-write transaction while one is held), what happens next is what the write
  * named at the call:
  *
- * - Nothing named: the client library's runner re-runs it on its backoff ladder (2^n seconds plus
- *   jitter) inside the driver's hour-long budget — a DURABLE write lands once the conflict ends,
- *   however long that takes. Unchanged by this contract.
+ * - Nothing named: the client library's runner re-runs it inside the driver's hour-long budget — a
+ *   DURABLE write lands once the conflict ends, however long that takes. The runner waits the
+ *   delay the backend named; where it named none, the driver names its own short one (a tenth of
+ *   a second, doubling to one second) in place of the runner's 2^n seconds, and each such abort
+ *   leaves one line at info: the attempt, the wait, the time so far — nothing of the write.
  * - A bounded policy (`retry: 'none'`, `retry: { attempts, maxMs }`): at most that many attempts
  *   (a short backoff of the driver's own between them), never past `maxMs`, after which the abort
  *   reaches the caller as the typed `TransactionRetryExhaustedError` carrying the attempts made,
@@ -67,7 +69,9 @@ const spannerConfig = {
 const spannerDriver = new SpannerDriver(spannerConfig, getTable);
 const competitorDriver = new SpannerDriver(spannerConfig, getTable);
 
-type DriverInternals = { logger: { error: (log: unknown) => void; debug: (log: unknown) => void } };
+type DriverInternals = {
+  logger: { error: (log: unknown) => void; info: (log: unknown) => void; debug: (log: unknown) => void };
+};
 type LogLine = { message: string; error?: unknown; obj?: any };
 const loggerOf = (driver: SpannerDriver) => (driver as unknown as DriverInternals).logger;
 
@@ -78,6 +82,12 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const abortLines = (spy: jest.SpyInstance): LogLine[] =>
   spy.mock.calls.map((call) => call[0] as LogLine).filter((log) => /^Transaction aborted at /.test(log.message));
 
+/** The lines at info that say an aborted write is being retried. */
+const retryLines = (spy: jest.SpyInstance): LogLine[] =>
+  spy.mock.calls
+    .map((call) => call[0] as LogLine)
+    .filter((log) => /^Transaction aborted and retried/.test(log.message));
+
 /** The longest a competitor holds its transaction: a victim re-run behind its caller's back still lands and is measured. */
 const MAX_HOLD_MS = 4_000;
 
@@ -86,6 +96,7 @@ describe('A write names its retry policy at the call; a bounded one surfaces the
   const db = new Db(spannerDriver, getTable, new TransactionContext());
   const competitorDb = new Db(competitorDriver, getTable, new TransactionContext());
   let debugLogSpy: jest.SpyInstance;
+  let infoLogSpy: jest.SpyInstance;
   let errorLogSpy: jest.SpyInstance;
 
   const nameOf = async (id: string): Promise<string | undefined> => (await db.get(table, { id }))?.name;
@@ -134,8 +145,10 @@ describe('A write names its retry policy at the call; a bounded one surfaces the
   }): Promise<{ id: string; outcome: unknown; elapsedMs: number; aborts: LogLine[] }> => {
     for (let scenario = 1; scenario <= 12; scenario += 1) {
       debugLogSpy?.mockRestore();
+      infoLogSpy?.mockRestore();
       errorLogSpy?.mockRestore();
       debugLogSpy = jest.spyOn(loggerOf(spannerDriver), 'debug').mockImplementation(() => undefined);
+      infoLogSpy = jest.spyOn(loggerOf(spannerDriver), 'info').mockImplementation(() => undefined);
       errorLogSpy = jest.spyOn(loggerOf(spannerDriver), 'error').mockImplementation(() => undefined);
       const { id } = await db.insert(table, { name: 'original' });
       const competitor = holdCompetitor(id);
@@ -169,6 +182,9 @@ describe('A write names its retry policy at the call; a bounded one surfaces the
     await SpannerEmulatorProvisioner.ensureProvisioned(spannerConfig);
     await spannerDriver.createDbIfNotExists();
     await spannerDriver.getTableManager().loadTable(table);
+    // The emulator aborts the competitor at times instead; its own retries say so at info on its
+    // own logger, which no case reads: kept off the run's output.
+    jest.spyOn(loggerOf(competitorDriver), 'info').mockImplementation(() => undefined);
   }, 60000);
 
   afterAll(async () => {
@@ -182,6 +198,7 @@ describe('A write names its retry policy at the call; a bounded one surfaces the
 
   afterEach(() => {
     debugLogSpy?.mockRestore();
+    infoLogSpy?.mockRestore();
     errorLogSpy?.mockRestore();
   });
 
@@ -274,19 +291,31 @@ describe('A write names its retry policy at the call; a bounded one surfaces the
     expect(elapsedMs).toBeLessThan(2_000);
   }, 120000);
 
-  test('the default stays the library`s: a durable update (no policy) under a competitor released after half a second re-runs on the runner`s ladder and lands', async () => {
+  test('the default is the runner`s retry on the driver`s short wait: a durable update (no policy) aborted once lands in under a second, and one line at info says so — the attempt and its wait, nothing of the write', async () => {
     const { id, outcome, elapsedMs, aborts } = await contendUntilAborted({
       fire: (rowId) => db.update(table, { id: rowId, name: 'durable' }),
-      release: { afterMs: 500 },
-      premise: (victim, aborts) => victim === 'resolved' && aborts.length > 0,
+      // The competitor lets go right after the victim's first attempt met it: the re-run finds the row free.
+      release: { afterMs: 50 },
+      premise: (victim, aborts) => victim === 'resolved' && aborts.length === 1,
     });
 
     expect(outcome).toBe('resolved');
-    // The runner's first ladder step is 2^1 s plus jitter: the durable write waited it out.
-    expect(elapsedMs).toBeGreaterThanOrEqual(2_000);
+    // The runner's own first ladder step is 2^1 s plus jitter; the wait it was named is the driver's.
+    expect(elapsedMs).toBeLessThan(1_000);
     expect(aborts.map((line) => line.message)).toEqual([
       'Transaction aborted at dml; the transaction runner retries it',
     ]);
+    const retries = retryLines(infoLogSpy);
+    expect(retries).toHaveLength(1);
+    expect(retries[0].obj).toEqual({
+      attempt: 1,
+      delayMs: expect.any(Number),
+      elapsedMs: expect.any(Number),
+      statement: { operation: 'UPDATE', table: table.name },
+    });
+    // The ladder's first step: a tenth of a second, plus up to a tenth of jitter.
+    expect(retries[0].obj.delayMs).toBeGreaterThanOrEqual(100);
+    expect(retries[0].obj.delayMs).toBeLessThan(200);
     expect(errorLogSpy).not.toHaveBeenCalled();
     expect(await nameOf(id)).toBe('durable');
   }, 120000);

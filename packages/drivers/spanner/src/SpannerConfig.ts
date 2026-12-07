@@ -37,9 +37,11 @@ export type SpannerConfig = {
    * Wall-clock budget (ms) the client library's transaction runner re-runs an ABORTED read-write
    * transaction within (default 3_600_000 — the library's own default). Spanner resolves a lock
    * conflict by aborting one transaction (wound-wait, gRPC ABORTED code 10); the runner re-runs
-   * the body on a fresh transaction after its backoff, and those retried aborts are logged at
-   * DEBUG, not ERROR. Only when this budget runs out does the transaction fail — the runner's
-   * DeadlineError, logged once at ERROR with the last abort as its cause.
+   * the body on a fresh transaction after the delay the backend named — or, where it named none,
+   * the driver's own short one (100 ms doubling to 1 s) in place of the runner's 2^n seconds —
+   * and those retried aborts are logged at DEBUG and once at INFO, not ERROR. Only when this
+   * budget runs out does the transaction fail — the runner's DeadlineError, logged once at ERROR
+   * with the last abort as its cause.
    */
   transactionRetryTimeoutMs?: number;
   /**
