@@ -1,4 +1,4 @@
-import { Database, Instance, Spanner, SpannerOptions, Transaction } from '@google-cloud/spanner';
+import { Database, Instance, protos, Spanner, SpannerOptions, Transaction } from '@google-cloud/spanner';
 import { SessionPoolOptions } from '@google-cloud/spanner/build/src/session-pool';
 import { DeadlineError } from '@google-cloud/spanner/build/src/transaction-runner';
 import {
@@ -45,6 +45,49 @@ class BoundedAttemptAbort {
 }
 
 /**
+ * An abort the backend named no retry delay for, thrown through the client library's transaction
+ * runner in the abort's place when the write names no retry policy: the abort's own code, which
+ * the runner re-runs on, and the driver's short delay (SpannerDriver.boundedRetryDelayMs) where
+ * the runner reads the backend's — a `google.rpc.RetryInfo` in the error's metadata; finding none
+ * it waits 2^n seconds. The retry stays the runner's own, on the same session; only its wait is
+ * named. Never leaves the driver: the runner re-runs on it, or carries it out as the last error
+ * of its budget error, which leaves around the abort itself (`unwrap`).
+ */
+class PromptlyRetriedAbort {
+  /** The metadata entry a backend names an abort's retry delay in, and the runner reads its wait from. */
+  private static readonly RETRY_INFO = 'google.rpc.retryinfo-bin';
+  readonly code = 10;
+  readonly metadata: { get(key: string): Uint8Array[] };
+
+  constructor(
+    readonly abort: unknown,
+    delayMs: number
+  ) {
+    const retryDelay = { seconds: Math.floor(delayMs / 1_000), nanos: (delayMs % 1_000) * 1_000_000 };
+    const retryInfo = protos.google.rpc.RetryInfo.encode({ retryDelay }).finish();
+    this.metadata = { get: (key) => (key === PromptlyRetriedAbort.RETRY_INFO ? [retryInfo] : []) };
+  }
+
+  /** The backend named a retry delay on `abort` itself: the runner waits exactly that, and the driver names none. */
+  static delayNamedByBackend(abort: unknown): boolean {
+    const { metadata } = abort as { metadata?: { get?(key: string): unknown[] | undefined } };
+    return (metadata?.get?.(PromptlyRetriedAbort.RETRY_INFO)?.length ?? 0) > 0;
+  }
+
+  /**
+   * What the runner threw, as it leaves the driver: its budget error is the one it builds around
+   * the last error it was shown — rebuilt around the abort itself, exactly as the runner builds
+   * it, where that last error is this.
+   */
+  static unwrap(thrown: unknown): unknown {
+    const last: unknown = thrown instanceof DeadlineError ? thrown.errors[0] : undefined;
+    return last instanceof PromptlyRetriedAbort
+      ? new DeadlineError(last.abort as DeadlineError['errors'][number])
+      : thrown;
+  }
+}
+
+/**
  * Google Spanner driver for ProteinJs Db
  */
 export class SpannerDriver implements DbDriver {
@@ -75,11 +118,13 @@ export class SpannerDriver implements DbDriver {
   /** Spanner's quota on query parameters per statement (see getStatementParameterLimit). */
   private static readonly STATEMENT_PARAMETER_LIMIT = 950;
   /**
-   * Between the attempts of a transaction under a caller-bounded retry policy
-   * (runBoundedTransaction): a short ladder of the driver's own — `BASE · 2^(attempt−1)` capped
-   * at `MAX`, plus up to `JITTER` — never the client library's (2^n seconds), which is sized for
-   * a write that must land however long a conflict lasts. A bounded policy is a best-effort
-   * write's: it re-tries promptly and loses promptly.
+   * The driver's own short ladder between the attempts of an aborted transaction —
+   * `BASE · 2^(attempt−1)` capped at `MAX`, plus up to `JITTER` — where the client library's own
+   * is 2^n seconds. Between the attempts of a caller-bounded retry policy (runBoundedTransaction):
+   * a best-effort write re-tries promptly and loses promptly. And, when the write names no
+   * policy, as the wait the client library's runner is named for an abort the backend named no
+   * delay for (abortShownToTheRunner): a durable write still has its whole retry budget to land
+   * in, and no longer waits seconds for a conflict that is over in less.
    */
   private static readonly BOUNDED_RETRY_BASE_DELAY_MS = 100;
   private static readonly BOUNDED_RETRY_MAX_DELAY_MS = 1_000;
@@ -629,10 +674,11 @@ export class SpannerDriver implements DbDriver {
    * `runDml` ride — re-run when the database aborts it as the CALLER's retry policy says
    * (`options.retry`, a `TransactionRetryPolicy`):
    *
-   * - No policy: the client library's runner re-runs the body on its own backoff ladder (2^n
-   *   seconds, 32 s at most, plus jitter) inside the driver's budget (transactionRetryTimeoutMs,
-   *   an hour unless configured) — right for a durable write, which must land however long the
-   *   conflict lasts (runUnderRunner).
+   * - No policy: the client library's runner re-runs the body inside the driver's budget
+   *   (transactionRetryTimeoutMs, an hour unless configured) — right for a durable write, which
+   *   must land however long the conflict lasts (runUnderRunner). The runner waits the delay the
+   *   backend named on the abort; where it named none, the driver names its own short one in
+   *   place of the runner's 2^n seconds (abortShownToTheRunner).
    * - A bounded policy (`'none'`, or `{ attempts, maxMs }`): the driver's own road
    *   (runBoundedTransaction) — each attempt one single-attempt run under the runner, a short
    *   backoff of the driver's own between them, and past the bound the last abort reaches the
@@ -715,7 +761,10 @@ export class SpannerDriver implements DbDriver {
    * failure — each attempt's transaction is marked with its attempt number so the failure path
    * logs that abort at debug (operationFailure via retriedAbort). Only the runner giving up — its
    * budget spent, thrown as its DeadlineError carrying the last abort — is the failure, logged
-   * here at error with that cause, once.
+   * here at error with that cause, once. With no policy, the abort reaches the runner as
+   * abortShownToTheRunner says — with the driver's short delay where the backend named none, and
+   * a line at info — and what the runner throws leaves with the abort itself
+   * (PromptlyRetriedAbort.unwrap).
    *
    * Under a caller-bounded policy (`bounded`: the attempt number the bounded road is on), the
    * runner never re-runs: an abort leaves the body as BoundedAttemptAbort — no code, so the runner
@@ -750,11 +799,12 @@ export class SpannerDriver implements DbDriver {
               bodyErrors.add(handedBack);
               throw handedBack;
             }
-            throw error;
+            throw SpannerDriver.isAbort(error) ? this.abortShownToTheRunner(op, error, attempt, startTime) : error;
           }
         })
       );
-    } catch (error) {
+    } catch (thrown) {
+      const error = PromptlyRetriedAbort.unwrap(thrown);
       // What the BODY threw is the caller's own error, or a failure this driver already marked at
       // its door (a statement, the commit). Anything else was raised by the client library around
       // the body — beginning the transaction, acquiring a session, its retry budget (whose error
@@ -1110,13 +1160,38 @@ export class SpannerDriver implements DbDriver {
     return { attempts: policy.attempts, maxMs: policy.maxMs };
   }
 
-  /** The bounded road's wait before re-running the attempt after `attempt` (see BOUNDED_RETRY_BASE_DELAY_MS). */
+  /** The driver's short wait before the attempt after `attempt` is re-run (see BOUNDED_RETRY_BASE_DELAY_MS). */
   private boundedRetryDelayMs(attempt: number): number {
     const ladder = Math.min(
       SpannerDriver.BOUNDED_RETRY_BASE_DELAY_MS * 2 ** (attempt - 1),
       SpannerDriver.BOUNDED_RETRY_MAX_DELAY_MS
     );
     return ladder + Math.floor(Math.random() * SpannerDriver.BOUNDED_RETRY_JITTER_MS);
+  }
+
+  /**
+   * An abort on its way to the client library's runner when the write names no retry policy. The
+   * runner re-runs the body on it, on the same session, after the delay it reads on the error.
+   * Where the backend named one, the abort goes as it is. Where it named none, the abort goes as
+   * PromptlyRetriedAbort, naming the driver's short delay (boundedRetryDelayMs) in place of the
+   * runner's 2^n seconds — for as long as the caller is still waiting: past the operation
+   * deadline, which has failed the caller by then (withDeadline), the abort goes as it is again.
+   * One line at info says so each time, with nothing of the write on it: the attempt, the delay
+   * the driver named, the time since the first attempt began, and the shape of the statement
+   * the abort arrived at.
+   */
+  private abortShownToTheRunner(op: string, abort: unknown, attempt: number, startTime: bigint): unknown {
+    const elapsedMs = Number(process.hrtime.bigint() - startTime) / 1_000_000;
+    const goesAsItIs = PromptlyRetriedAbort.delayNamedByBackend(abort) || elapsedMs >= this.getOperationDeadlineMs();
+    const delayMs = goesAsItIs ? undefined : this.boundedRetryDelayMs(attempt);
+    const statement = abort instanceof SpannerOperationError ? abort.statement : undefined;
+    this.writeStatementLine(() =>
+      this.logger.info({
+        message: `Transaction aborted and retried: ${op}`,
+        obj: { attempt, delayMs, elapsedMs, statement },
+      })
+    );
+    return delayMs === undefined ? abort : new PromptlyRetriedAbort(abort, delayMs);
   }
 
   private deadlineFailuresBeforeRecycle(): number {
