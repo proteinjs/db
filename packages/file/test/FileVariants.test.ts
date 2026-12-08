@@ -1,4 +1,4 @@
-import { getDbAsSystem, QueryBuilderFactory } from '@proteinjs/db';
+import { getDbAsSystem, QueryBuilderFactory, Reference } from '@proteinjs/db';
 import { SourceRepository } from '@proteinjs/reflection';
 import { UserAuth, UserRepo, User, guestUser } from '@proteinjs/user';
 import { File } from '../src/tables/FileTable';
@@ -517,6 +517,57 @@ describe('access — a variant is readable by whoever can read its original, and
     testEnv.actAs(recipient);
     expect(await new FileStorage().getFile(copy.id)).toBeUndefined();
     expect(ownersOwn.equals(stageBytes)).toBe(true);
+  });
+
+  it("what a row names is the library's to write, and a user's own write names one thing, a preview of their own when the file is made: a create that names a stranger's file, or any file as its stage, its original or its copy for others, is refused whole, and an update leaves what the row names as it was", async () => {
+    const mine = await createOwnerPicture('names.jpg');
+    const mineToo = await createOwnerPicture('named.jpg');
+    testEnv.actAs(stranger);
+    const theirs = await new FileStorage().createFile(
+      { name: 'theirs.jpg', type: 'image/jpeg', size: originalBytes.length } as File,
+      originalBytes.toString('base64')
+    );
+    testEnv.actAs(owner);
+    const naming = (file: File) => new Reference<File>(tables.File.name, file.id);
+    const create = (name: string, names: Partial<File>) =>
+      new FileStorage().createFile({ name, type: 'image/jpeg', size: 1, ...names } as unknown as File, 'AA==');
+    // The row-level refusal, told as a caller tells it: by its name.
+    const refused = { name: 'RecordAccessError' };
+    // The four columns of a file's row that name another file, said here and not read from the library.
+    const columns = ['preview', 'stage', 'variantOf', 'copyForOthers'] as const;
+    const named = (file: File | undefined) => columns.map((column) => file?.[column]?._id ?? null);
+
+    // WHEN A FILE IS MADE: a preview of the user's own is written; a stranger's is not; and no file,
+    // the user's own or not, is named in a column the library alone writes.
+    const made = await create('made-with-a-preview.jpg', { preview: naming(mineToo) });
+    expect(named(await rowAsSystem(made.id))).toEqual([mineToo.id, null, null, null]);
+    await expect(create('asks-preview.jpg', { preview: naming(theirs) })).rejects.toMatchObject(refused);
+    for (const column of ['stage', 'variantOf', 'copyForOthers'] as const) {
+      await expect(create(`asks-${column}.jpg`, { [column]: naming(mineToo) })).rejects.toMatchObject(refused);
+      await expect(create(`asks-${column}.jpg`, { [column]: naming(theirs) })).rejects.toMatchObject(refused);
+    }
+    expect((await fileRowsInScope(owner.id)).filter((file) => file.name.startsWith('asks-'))).toEqual([]);
+
+    // AN UPDATE: the library has named a preview and a stage on the row, as a first read does. Whatever
+    // a user's update names in any of the four, a stranger's file, a file of their own or nothing, the
+    // row names what it named, and the rest of the update is written.
+    await new FileStorage().getVariant(mine.id, 'preview');
+    await new FileStorage().getVariant(mine.id, 'stage');
+    const before = named(await rowAsSystem(mine.id));
+    expect(before.filter((id) => id !== null)).toHaveLength(2);
+    for (const column of columns) {
+      for (const asked of [naming(theirs), naming(mineToo), null]) {
+        const name = `renamed-${column}.jpg`;
+        await new FileStorage().updateFile({ ...mine, name, [column]: asked } as unknown as File);
+        const row = await rowAsSystem(mine.id);
+        expect(named(row)).toEqual(before);
+        expect(row?.name).toEqual(name);
+      }
+    }
+
+    // The stranger's file is as it was.
+    expect((await rowAsSystem(theirs.id))?.scope).toEqual(stranger.id);
+    expect(driver.store.has(theirs.id)).toBe(true);
   });
 });
 
