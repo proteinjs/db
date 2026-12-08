@@ -15,5 +15,12 @@
     "packages/drivers/knex/test/DynamicReferenceColumn.test.ts",
     "packages/drivers/knex/test/PreloadReferences.test.ts"
   ],
-  "removes": []
+  "removes": [],
+  "section": {
+    "heading": "## Data — a delete removes what belongs to the deleted row",
+    "text": "- **A delete carried on by the system keeps to the owner’s rows.** What is removed along with a deleted row is looked for among the rows of that row’s owner.",
+    "smoke": [
+      "- About 2 minutes, NOT RUN: delete a thought of yours that has a chat and a picture, then delete a chat. Expect: each leaves Home and its space, and your other thoughts and chats are as they were."
+    ]
+  }
 }
