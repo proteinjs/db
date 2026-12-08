@@ -1,10 +1,18 @@
 {
   "branch": "fix/a-preloaded-reference-asks-its-tables-service-door",
-  "packages": ["db", "drivers/spanner", "drivers/knex"],
+  "packages": ["db", "query", "drivers/spanner", "drivers/knex"],
   "suites": [
     "packages/db/",
+    "packages/query/",
     "packages/drivers/spanner/test/PreloadReferences.test.ts",
     "packages/drivers/knex/test/PreloadReferences.test.ts"
   ],
-  "removes": []
+  "removes": [],
+  "section": {
+    "heading": "## Data — a row that comes with another is read by its own table’s rules",
+    "text": "- **A row that comes with another is read by its own table’s rules.** A list that brings a second kind of row along with its own asks that kind’s own service for it.",
+    "smoke": [
+      "- About 1 minute, NOT RUN: open Home, then open a chat from Home. Expect: your recent spaces show with their names, and the chat opens with its messages."
+    ]
+  }
 }
