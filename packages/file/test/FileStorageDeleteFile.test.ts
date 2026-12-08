@@ -135,12 +135,24 @@ describe('FileStorage.deleteFile', () => {
   /** `file` as the row of another file names it in a column for a derived file. */
   const naming = (file: File) => new Reference<File>(tables.File.name, file.id);
 
-  /** Stores a file of the acting user's whose row names the derived files given. */
-  const storedFile = (name: string, derivedFiles: Partial<Pick<File, 'preview' | 'stage' | 'copyForOthers'>> = {}) =>
-    new FileStorage().createFile(
-      { name, type: 'image/png', size: name.length, ...derivedFiles } as Omit<File, keyof ScopedRecord>,
+  /**
+   * Stores a file of the acting user's whose row names the derived files given. They are named on
+   * it as the library names them, as the system: what a row names is the library's to write.
+   */
+  const storedFile = async (
+    name: string,
+    derivedFiles: Partial<Pick<File, 'preview' | 'stage' | 'copyForOthers'>> = {}
+  ): Promise<File> => {
+    const file = await new FileStorage().createFile(
+      { name, type: 'image/png', size: name.length } as Omit<File, keyof ScopedRecord>,
       name
     );
+    if (Object.keys(derivedFiles).length === 0) {
+      return file;
+    }
+    expect(await getDbAsSystem().update(tables.File, { id: file.id, ...derivedFiles })).toBe(1);
+    return { ...file, ...derivedFiles };
+  };
 
   /** Stores a file that names a preview, a stage variant and a copy for others, each a stored file of its own. */
   const storedFileWithDerivedFiles = async (name: string) => {
