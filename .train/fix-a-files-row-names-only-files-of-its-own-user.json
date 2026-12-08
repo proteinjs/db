@@ -1,0 +1,25 @@
+{
+  "branch": "fix/a-files-row-names-only-files-of-its-own-user",
+  "packages": ["file"],
+  "suites": [
+    "packages/file/test/DbFileStorageDriverMissingBytes.test.ts",
+    "packages/file/test/FileByteAccess.test.ts",
+    "packages/file/test/FileCopyForOthers.test.ts",
+    "packages/file/test/FileDerivedProvenance.test.ts",
+    "packages/file/test/FileDerivedTransparent.test.ts",
+    "packages/file/test/FileMediaMetadata.test.ts",
+    "packages/file/test/FileSharedReachability.test.ts",
+    "packages/file/test/FileStorageDeleteFile.test.ts",
+    "packages/file/test/FileVariants.test.ts",
+    "packages/file/test/GetFileBytesRoute.test.ts",
+    "packages/file/test/GetFileRoute.test.ts"
+  ],
+  "removes": [],
+  "section": {
+    "heading": "## Files — a file’s preview and copies are files of the same person",
+    "text": "- **A file’s preview and copies are its own person’s.** What a file’s row names is written by the file library; a person’s own save names one thing, a preview of their own when the file is made.",
+    "smoke": [
+      "- About 2 minutes, NOT RUN: attach a picture, a PDF and a short video to one chat message and send it. Expect: the picture shows, the PDF’s card shows its first page, and the video shows its poster and plays."
+    ]
+  }
+}
