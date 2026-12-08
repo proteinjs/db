@@ -1,0 +1,18 @@
+{
+  "branch": "fix/a-writes-wait-asks-its-tables-service-doors-r2",
+  "packages": ["db", "query", "drivers/spanner"],
+  "suites": [
+    "packages/db/",
+    "packages/query/",
+    "packages/drivers/spanner/test/WritesDeclareTheirDependencies.test.ts",
+    "packages/drivers/spanner/test/InsertsDeclareTheRowsTheyReference.test.ts"
+  ],
+  "removes": [],
+  "section": {
+    "heading": "## Data — a save’s wait goes through each table’s own service",
+    "text": "- **A save’s wait goes through each table’s own service.** A write that depends on rows of other tables waits for them through the service of the table that holds them.",
+    "smoke": [
+      "- About 1 minute, NOT RUN: paste a list of twenty lines into a new thought, then reload. Expect: all twenty lines are there, in order."
+    ]
+  }
+}
