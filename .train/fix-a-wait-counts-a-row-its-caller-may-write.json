@@ -1,12 +1,17 @@
 {
   "branch": "fix/a-wait-counts-a-row-its-caller-may-write",
-  "packages": [
-    "db",
-    "drivers/spanner"
-  ],
+  "packages": ["db", "query", "drivers/spanner"],
   "suites": [
-    "packages/drivers/spanner/test/WritesDeclareTheirDependencies.test.ts",
-    "packages/db/test/TableServiceAuth.test.ts"
+    "packages/db/",
+    "packages/query/",
+    "packages/drivers/spanner/test/WritesDeclareTheirDependencies.test.ts"
   ],
-  "removes": []
+  "removes": [],
+  "section": {
+    "heading": "## Data — a save that waits on earlier rows counts the ones its person may write",
+    "text": "- **A waiting save counts the rows its person may write.** A write that depends on earlier rows waits for the ones its caller may write.",
+    "smoke": [
+      "- About 1 minute, NOT RUN: make a new thought and start typing at once, then reload. Expect: the thought is there with your words."
+    ]
+  }
 }
