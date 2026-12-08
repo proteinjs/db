@@ -298,7 +298,7 @@ describe('the ingest door — deriveVariants with the bytes in hand', () => {
 });
 
 describe('the lifecycle — the stage dies with its original and with its bytes, exactly as the preview does', () => {
-  it('deleting the original deletes the stage variant: its row and its bytes (the cascade)', async () => {
+  it('deleting the original deletes the stage variant: its row and its bytes', async () => {
     const file = await createOwnerPicture('gone.jpg');
     const { variants } = await new FileStorage().deriveVariants(file, originalBytes);
     expect(driver.store.has(variants.stage!.id)).toBe(true);
