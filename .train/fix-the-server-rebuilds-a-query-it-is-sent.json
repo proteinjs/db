@@ -2,5 +2,12 @@
   "branch": "fix/the-server-rebuilds-a-query-it-is-sent",
   "packages": ["db", "query"],
   "suites": ["packages/db/", "packages/query/"],
-  "removes": []
+  "removes": [],
+  "section": {
+    "heading": "## Data — the server rebuilds each query a page sends",
+    "text": "- **The server rebuilds each query a page sends.** What a page asks for is put together again on the server before it runs, and the page gets the same rows as before.",
+    "smoke": [
+      "- About 1 minute, NOT RUN: open Home, a space, a thought and a chat. Expect: each shows its lists and its content as before."
+    ]
+  }
 }
