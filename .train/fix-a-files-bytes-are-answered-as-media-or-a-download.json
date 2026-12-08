@@ -13,8 +13,8 @@
     "heading": "## Files — a file’s bytes are answered as media or as a download",
     "text": "- **A file’s bytes are answered by their kind.** A picture, a film or a sound is answered under its own type to be drawn or played, and any other kind of file is answered as a download.",
     "smoke": [
-      "- Open a thought with a picture in it: the picture shows.",
-      "- A picture kept on the device shows with no connection."
+      "- About 1 minute, NOT RUN: open a thought with a picture in it. Expect: the picture shows.",
+      "- About 1 minute, NOT RUN: with a picture kept on the device, turn the connection off and open its thought. Expect: the picture shows."
     ]
   }
 }
