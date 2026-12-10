@@ -130,6 +130,12 @@ export class SpannerDriver implements DbDriver {
   private static readonly BOUNDED_RETRY_MAX_DELAY_MS = 1_000;
   private static readonly BOUNDED_RETRY_JITTER_MS = 100;
   /**
+   * How far the wait the runner is named keeps doubling on the emulator (emulatorRetryDelayMs):
+   * the client library's own ceiling — its runner never waits more than 2^5 seconds between
+   * attempts.
+   */
+  private static readonly EMULATOR_RETRY_MAX_DELAY_MS = 32_000;
+  /**
    * Every transaction the driver currently drives, keyed by that attempt's transaction handle:
    * its attempt number, and whether it runs under a caller-bounded retry policy — how the failure
    * path (operationFailure) knows a statement ran inside a driver-driven transaction, which
@@ -204,13 +210,19 @@ export class SpannerDriver implements DbDriver {
           Object.assign(
             { projectId: this.config.projectId },
             keepalive,
+            this.emulatorChannelOptions(),
             this.envTokenAuthOverride(),
             this.config.spannerOptions
           )
         );
       } else {
         SpannerDriver.SPANNER = new Spanner(
-          Object.assign({ projectId: this.config.projectId }, keepalive, this.envTokenAuthOverride())
+          Object.assign(
+            { projectId: this.config.projectId },
+            keepalive,
+            this.emulatorChannelOptions(),
+            this.envTokenAuthOverride()
+          )
         );
       }
     }
@@ -400,7 +412,7 @@ export class SpannerDriver implements DbDriver {
             // The gRPC deadline is what actually cancels the RPC on a dead channel: the stream
             // errors, the library ends the snapshot, and the borrowed session RETURNS to the
             // pool. The withDeadline race alone would fail the caller but leak the session.
-            gaxOptions: { timeout: this.getOperationDeadlineMs() },
+            gaxOptions: this.queryGaxOptions(runner),
           })
         )
       );
@@ -1107,6 +1119,78 @@ export class SpannerDriver implements DbDriver {
   }
 
   /**
+   * Per-call gax options for a query (ExecuteStreamingSql). The gRPC deadline (see executeQuery)
+   * applies everywhere. The transport's own re-send of the call differs by backend:
+   *
+   * - Real Spanner: gax's default stands. A streamed call that fails before any response is sent
+   *   again by the transport (twice at the most, seconds apart) — its resilience to a transient
+   *   blip.
+   * - Emulator (SPANNER_EMULATOR_HOST — the same switch the client library keys on), on a
+   *   transaction the driver drives: `noResponseRetries: 0` makes the call single-attempt. What
+   *   fails a query before any response there is an ABORT — the emulator holds one read-write
+   *   transaction at a time and aborts any other, where Spanner would often make it wait — and a
+   *   re-send cannot cure it: on the aborted transaction it is aborted again, and as a
+   *   transaction's first statement it begins a fresh transaction of its own, seconds later
+   *   either way. The abort is the runner's to act on — the whole body runs again — so it reaches
+   *   the runner at once. Any other failure before a response reaches the caller at once as well,
+   *   but for an unreachable emulator, which the client library's own result stream sends again
+   *   by itself, with no wait of its own: emulatorChannelOptions is what spaces those.
+   */
+  private queryGaxOptions(runner: Database | Transaction): {
+    timeout: number;
+    retryRequestOptions?: { noResponseRetries: number };
+  } {
+    const gaxOptions: { timeout: number; retryRequestOptions?: { noResponseRetries: number } } = {
+      timeout: this.getOperationDeadlineMs(),
+    };
+    if (process.env.SPANNER_EMULATOR_HOST && SpannerDriver.RUNNER_ATTEMPTS.has(runner as Transaction)) {
+      gaxOptions.retryRequestOptions = { noResponseRetries: 0 };
+    }
+    return gaxOptions;
+  }
+
+  /**
+   * Channel options of the driver's own for the process-wide client, by backend:
+   *
+   * - Real Spanner: none.
+   * - Emulator (SPANNER_EMULATOR_HOST — the same switch the client library keys on): a retry
+   *   policy of the gRPC library's own for the two streamed read calls, for UNAVAILABLE alone:
+   *   five attempts, the wait between them drawn by the library at random between nothing and a
+   *   backoff that starts at 0.2 s and doubles to 2 s — a tenth of a second doubling to a second
+   *   on average. A query on a transaction the driver drives is not sent again by the transport
+   *   there (queryGaxOptions), and while the emulator cannot be reached the client library's own
+   *   result stream sends it again at once, without a wait or a count: thousands of sends a
+   *   second. With the policy each of those sends first waits out gRPC's own spaced attempts, so
+   *   that loop is paced: a few sends a second. An abort is not UNAVAILABLE: it is retried by no
+   *   one here and still reaches the runner at once.
+   */
+  private emulatorChannelOptions(): { 'grpc.service_config'?: string } {
+    if (!process.env.SPANNER_EMULATOR_HOST) {
+      return {};
+    }
+    const streamedReads = ['ExecuteStreamingSql', 'StreamingRead'].map((method) => ({
+      service: 'google.spanner.v1.Spanner',
+      method,
+    }));
+    return {
+      'grpc.service_config': JSON.stringify({
+        methodConfig: [
+          {
+            name: streamedReads,
+            retryPolicy: {
+              maxAttempts: 5,
+              initialBackoff: '0.2s',
+              maxBackoff: '2s',
+              backoffMultiplier: 2,
+              retryableStatusCodes: ['UNAVAILABLE'],
+            },
+          },
+        ],
+      }),
+    };
+  }
+
+  /**
    * Session-pool options for the process-wide Database handle (`Instance.database()`'s second
    * argument — the only place pool options enter; the Spanner client constructor carries none).
    * An explicit `SpannerConfig.sessionPoolOptions` is the contract and always wins. Otherwise,
@@ -1170,20 +1254,40 @@ export class SpannerDriver implements DbDriver {
   }
 
   /**
+   * The wait the runner is named after attempt `attempt` on the emulator (abortShownToTheRunner):
+   * the driver's short ladder, but doubling on to the client library's own ceiling instead of
+   * stopping at a second. The emulator holds one read-write transaction at a time, and each time
+   * another asks for the database it aborts the holder with a chance of its own choosing (one in
+   * five unless set): a transaction held open is asked again no more often than the doubling
+   * asks, never once a second. A conflict there is usually over in the other transaction's few
+   * local statements, long before the ladder has grown.
+   */
+  private emulatorRetryDelayMs(attempt: number): number {
+    const ladder = Math.min(
+      SpannerDriver.BOUNDED_RETRY_BASE_DELAY_MS * 2 ** (attempt - 1),
+      SpannerDriver.EMULATOR_RETRY_MAX_DELAY_MS
+    );
+    return ladder + Math.floor(Math.random() * SpannerDriver.BOUNDED_RETRY_JITTER_MS);
+  }
+
+  /**
    * An abort on its way to the client library's runner when the write names no retry policy. The
    * runner re-runs the body on it, on the same session, after the delay it reads on the error.
    * Where the backend named one, the abort goes as it is. Where it named none, the abort goes as
-   * PromptlyRetriedAbort, naming the driver's short delay (boundedRetryDelayMs) in place of the
-   * runner's 2^n seconds — for as long as the caller is still waiting: past the operation
-   * deadline, which has failed the caller by then (withDeadline), the abort goes as it is again.
-   * One line at info says so each time, with nothing of the write on it: the attempt, the delay
-   * the driver named, the time since the first attempt began, and the shape of the statement
-   * the abort arrived at.
+   * PromptlyRetriedAbort, naming the driver's short delay (boundedRetryDelayMs; on the emulator,
+   * emulatorRetryDelayMs) in place of the runner's 2^n seconds — for as long as the caller is
+   * still waiting: past the operation deadline, which has failed the caller by then
+   * (withDeadline), the abort goes as it is again. One line at info says so each time, with
+   * nothing of the write on it: the attempt, the delay the driver named, the time since the first
+   * attempt began, and the shape of the statement the abort arrived at.
    */
   private abortShownToTheRunner(op: string, abort: unknown, attempt: number, startTime: bigint): unknown {
     const elapsedMs = Number(process.hrtime.bigint() - startTime) / 1_000_000;
     const goesAsItIs = PromptlyRetriedAbort.delayNamedByBackend(abort) || elapsedMs >= this.getOperationDeadlineMs();
-    const delayMs = goesAsItIs ? undefined : this.boundedRetryDelayMs(attempt);
+    const namedDelayMs = process.env.SPANNER_EMULATOR_HOST
+      ? this.emulatorRetryDelayMs(attempt)
+      : this.boundedRetryDelayMs(attempt);
+    const delayMs = goesAsItIs ? undefined : namedDelayMs;
     const statement = abort instanceof SpannerOperationError ? abort.statement : undefined;
     this.writeStatementLine(() =>
       this.logger.info({
