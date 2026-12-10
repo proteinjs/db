@@ -1,7 +1,9 @@
+import { getDbAsSystem } from '@proteinjs/db';
 import { SourceRepository } from '@proteinjs/reflection';
 import { User } from '@proteinjs/user';
 import { ServiceRefusal } from '@proteinjs/service';
 import { File } from '../src/tables/FileTable';
+import { tables } from '../src/tables/tables';
 import { FileStorage } from '../src/FileStorage';
 import { DbFileStorageDriver } from '../src/DbFileStorageDriver';
 import { FileTestEnvironment } from './FileTestEnvironment';
@@ -28,12 +30,31 @@ const poisonBase64 = poisonBytes.toString('base64');
  *   any caller poison another user's bytes (with the DbFileStorageDriver: caller-scoped chunk
  *   inserts landing beside the owner's — this suite runs that real driver so the intact-bytes
  *   assertions prove no chunk ever landed).
+ * - **A file's update** (`updateFile`): the store is told of it only once the caller's own row has
+ *   taken it — owner scope again. An update no row took is the named `File not found`, and what the
+ *   store holds about the file (its type, its name, its size) stays what its row says.
  *
  * The resolver is stubbed at the seam (content packages sit above db-file); denial is the named
  * `File not found` — existence is not leaked to unauthorized callers.
  */
 
+/** What a store keeps about a file beside its bytes. */
+type ToldOfAFile = { name: string; type: string; size: number };
+
+/**
+ * The real chunked driver, which also keeps what it was last told of each file, as a store that
+ * holds a file's type, name and size beside its bytes does.
+ */
+class DbFileStorageDriverThatIsTold extends DbFileStorageDriver {
+  readonly told = new Map<string, ToldOfAFile>();
+
+  async updateFile(file: File): Promise<void> {
+    this.told.set(file.id, { name: file.name, type: file.type, size: file.size });
+  }
+}
+
 const testEnv = new FileTestEnvironment();
+const driver = new DbFileStorageDriverThatIsTold();
 type SourceRepositoryInternals = { objectCache: Record<string, unknown[]> };
 const objectCache = () => (SourceRepository.get() as unknown as SourceRepositoryInternals).objectCache;
 
@@ -58,7 +79,7 @@ beforeAll(async () => {
     },
   ];
   // The real chunked driver: write-gate bites are proven at the chunk-row level, not a mock.
-  testEnv.setDriver(new DbFileStorageDriver());
+  testEnv.setDriver(driver);
   owner = await testEnv.createUser({ name: 'File owner', email: 'byte-owner@test.local' });
   recipient = await testEnv.createUser({ name: 'Share recipient', email: 'byte-recipient@test.local' });
   stranger = await testEnv.createUser({ name: 'Stranger', email: 'byte-stranger@test.local' });
@@ -145,5 +166,41 @@ describe('byte writes gate on the caller WRITING the row (owner scope; read-reac
     await new FileStorage().updateFileData(file.id, poisonBase64);
 
     expect(await new FileStorage().getFileData(file.id)).toEqual(poisonBase64);
+  });
+});
+
+describe("a file's update reaches the store only once the caller's own row has taken it", () => {
+  /** The file's row as it stands, read as the system. */
+  const rowAsSystem = async (fileId: string) => await getDbAsSystem().get(tables.File, { id: fileId });
+
+  it("the owner's update is written and the store is told; an update no row took is the named miss, and row and store stay as they were", async () => {
+    const file = await createOwnerFile('renamable.bin');
+    const asTheOwnerLeftIt: ToldOfAFile = {
+      name: 'renamed.bin',
+      type: 'application/octet-stream',
+      size: rawBytes.length,
+    };
+
+    await expect(new FileStorage().updateFile({ ...file, name: 'renamed.bin' })).resolves.toBeUndefined();
+    expect(await rowAsSystem(file.id)).toMatchObject(asTheOwnerLeftIt);
+    expect(driver.told.get(file.id)).toEqual(asTheOwnerLeftIt);
+
+    // Neither a stranger nor a recipient who may read the file writes its row: each is told so.
+    reachableFileIds.add(file.id);
+    for (const caller of [stranger, recipient]) {
+      testEnv.actAs(caller);
+      await expect(new FileStorage().updateFile({ ...file, name: 'theirs.html', type: 'text/html' })).rejects.toThrow(
+        `File not found: ${file.id}`
+      );
+    }
+    // A file that is not there is the same miss.
+    testEnv.actAs(owner);
+    const notThere: File = { ...file, id: 'no-such-file' };
+    await expect(new FileStorage().updateFile(notThere)).rejects.toThrow('File not found: no-such-file');
+
+    // The outcome that matters: the row and what the store holds about the file are as the owner left them.
+    expect(await rowAsSystem(file.id)).toMatchObject(asTheOwnerLeftIt);
+    expect(driver.told.get(file.id)).toEqual(asTheOwnerLeftIt);
+    expect(driver.told.has(notThere.id)).toBe(false);
   });
 });

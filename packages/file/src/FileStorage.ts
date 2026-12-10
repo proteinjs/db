@@ -298,11 +298,20 @@ export class FileStorage implements FileStorageService {
 
   /**
    * Updates the metadata of a given file.
+   *
+   * Gated on the caller's row update — owner scope is the write grant on ScopedRecords, the same
+   * grant {@link updateFileData} asks. The store is told of the update only once a row has taken
+   * it, so what the store holds about a file (its type, its name, its size) is what its row says.
    * @param file - The updated file to persist.
+   * @throws When no file row took the update — it does not exist or is not writable by the caller:
+   *         the same named miss as {@link updateFileData}'s either way.
    */
   async updateFile(file: Omit<File, keyof ScopedRecord>): Promise<void> {
     const db = getScopedDb();
-    await db.update(tables.File, file);
+    const rowsUpdated = await db.update(tables.File, file);
+    if (rowsUpdated === 0) {
+      throw new Error(`File not found: ${(file as File).id}`);
+    }
 
     const driver = FileStorage.getDriver();
     if (driver.updateFile) {
