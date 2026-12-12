@@ -3,6 +3,14 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [1.16.20](https://github.com/proteinjs/db/compare/@proteinjs/db-driver-knex@1.16.19...@proteinjs/db-driver-knex@1.16.20) (2026-12-12)
+
+**Note:** Version bump only for package @proteinjs/db-driver-knex
+
+
+
+
+
 ## [1.16.19](https://github.com/proteinjs/db/compare/@proteinjs/db-driver-knex@1.16.18...@proteinjs/db-driver-knex@1.16.19) (2026-11-26)
 
 **Note:** Version bump only for package @proteinjs/db-driver-knex

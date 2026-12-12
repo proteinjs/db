@@ -3,6 +3,17 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [1.11.2](https://github.com/proteinjs/db/compare/@proteinjs/db-query@1.11.1...@proteinjs/db-query@1.11.2) (2026-12-12)
+
+
+### Bug Fixes
+
+* **db:** the Db builds its own builder from a query it is sent ([f9e1980](https://github.com/proteinjs/db/commit/f9e198095e5861ade2c737e2371320cecb9c9550))
+
+
+
+
+
 ## [1.11.1](https://github.com/proteinjs/db/compare/@proteinjs/db-query@1.11.0...@proteinjs/db-query@1.11.1) (2026-10-16)
 
 **Note:** Version bump only for package @proteinjs/db-query

@@ -3,6 +3,24 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+# [1.39.0](https://github.com/proteinjs/db/compare/@proteinjs/db-driver-spanner@1.38.3...@proteinjs/db-driver-spanner@1.39.0) (2026-12-12)
+
+
+### Bug Fixes
+
+* **db-driver-spanner:** an aborted transaction with no retry delay from the backend is re-run after the driver's short delay, and each retried abort logs at info ([b129298](https://github.com/proteinjs/db/commit/b12929801d170ae9287bd0c28091165bc05e6f61))
+* **db-driver-spanner:** on the emulator an abort at a read reaches the runner at once, and the named delay doubles to the runner's own ceiling ([ac8f616](https://github.com/proteinjs/db/commit/ac8f616b39c6de9dace634dac9d5a97d0c13b2ab))
+* **db:** a write's wait asks each declared row's table for its own service door ([4075447](https://github.com/proteinjs/db/commit/40754477c0b16978e85805f73c96c4b42e7795f9))
+
+
+### Features
+
+* **db:** a column can refuse an update before it is written ([31756f5](https://github.com/proteinjs/db/commit/31756f56acb788a480ed5074bd4d38e127c43c93))
+
+
+
+
+
 ## [1.38.3](https://github.com/proteinjs/db/compare/@proteinjs/db-driver-spanner@1.38.2...@proteinjs/db-driver-spanner@1.38.3) (2026-11-26)
 
 

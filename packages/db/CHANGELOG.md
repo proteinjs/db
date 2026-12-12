@@ -3,6 +3,25 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+# [1.64.0](https://github.com/proteinjs/db/compare/@proteinjs/db@1.63.2...@proteinjs/db@1.64.0) (2026-12-12)
+
+
+### Bug Fixes
+
+* **db:** a preload through the service asks each referenced table's own door ([5640b6a](https://github.com/proteinjs/db/commit/5640b6af8767b9905f71aaa42ad28b96988a9259))
+* **db:** a write's wait asks each declared row's table for its own service door ([4075447](https://github.com/proteinjs/db/commit/40754477c0b16978e85805f73c96c4b42e7795f9))
+* **db:** the Db builds its own builder from a query it is sent ([f9e1980](https://github.com/proteinjs/db/commit/f9e198095e5861ade2c737e2371320cecb9c9550))
+
+
+### Features
+
+* **db:** a cascade made as the system keeps to the holder's owner ([c063360](https://github.com/proteinjs/db/commit/c063360b4955e931561cbac903f2e990b3c14a43))
+* **db:** a column can refuse an update before it is written ([31756f5](https://github.com/proteinjs/db/commit/31756f56acb788a480ed5074bd4d38e127c43c93))
+
+
+
+
+
 ## [1.63.2](https://github.com/proteinjs/db/compare/@proteinjs/db@1.63.1...@proteinjs/db@1.63.2) (2026-11-26)
 
 

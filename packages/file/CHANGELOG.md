@@ -3,6 +3,19 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [1.12.1](https://github.com/proteinjs/db/compare/@proteinjs/db-file@1.12.0...@proteinjs/db-file@1.12.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* **file:** a file's bytes go out as a picture, a film, a sound, or a download ([0bf8020](https://github.com/proteinjs/db/commit/0bf80207e7867f683f3b93c620a7e630f2b9813e))
+* **file:** a file's update that saves nothing says so ([660ad7e](https://github.com/proteinjs/db/commit/660ad7e6d47d5f6f8025f91f35ce1cb32249b74a))
+* **file:** what a file's row names is the library's to write ([ad2f6ed](https://github.com/proteinjs/db/commit/ad2f6edc30ecb17e1f275fa02aa7684543ce623b))
+
+
+
+
+
 # [1.12.0](https://github.com/proteinjs/db/compare/@proteinjs/db-file@1.11.11...@proteinjs/db-file@1.12.0) (2026-11-29)
 
 
