@@ -441,7 +441,7 @@ export class Db<R extends Record = Record> implements DbService<R> {
       }
     }
     await addUpdateFieldValues(table, recordCopy);
-    const qb = await this.builderFor(table, query, true);
+    const qb = this.theCodesOwnBuilder(table, query) ?? (await this.builderFor(table, query, true));
     await this.addColumnQueries(table, qb, 'write');
     if (!query) {
       qb.condition({ field: 'id', operator: '=', value: recordCopy.id as T[keyof T] });
@@ -588,7 +588,7 @@ export class Db<R extends Record = Record> implements DbService<R> {
       this.auth.canDelete(table);
     }
 
-    const qb = await this.builderFor(table, query, true);
+    const qb = this.theCodesOwnBuilder(table, query) ?? (await this.builderFor(table, query, true));
     await this.addColumnQueries(table, qb, 'delete');
     const recordsToDelete = await this._query(table, qb);
     if (recordsToDelete.length == 0) {
@@ -818,7 +818,7 @@ export class Db<R extends Record = Record> implements DbService<R> {
    * which drift under concurrent writes (rows slide across window frames).
    */
   async query<T extends R>(table: Table<T>, query: Query<T>, options?: HeldQueryOptions<T>): Promise<T[]> {
-    const qb = await this.builderFor(table, query);
+    const qb = this.theCodesOwnBuilder(table, query) ?? (await this.builderFor(table, query));
 
     // Public query interface always runs column queries
     await this.addColumnQueries(table, qb);
@@ -951,7 +951,7 @@ export class Db<R extends Record = Record> implements DbService<R> {
       this.auth.canQuery(table);
     }
 
-    const qb = await this.builderFor(table, query);
+    const qb = this.theCodesOwnBuilder(table, query) ?? (await this.builderFor(table, query));
     qb.aggregate({ function: 'COUNT', resultProp: 'count' });
     await this.addColumnQueries(table, qb);
     const generateQuery = (config: DbDriverQueryStatementConfig) =>
@@ -991,6 +991,19 @@ export class Db<R extends Record = Record> implements DbService<R> {
   }
 
   /**
+   * The builder of a query the running code made (its own builder, or a query written as an object),
+   * taken as it is and AT ONCE: nothing is waited for, so the table's first column query is asked in
+   * the turn the query was made in, as it always was. A column query that reads who is asking (a
+   * session's user, the caller's stack) reads it there. Undefined for a builder that was read from a
+   * text: {@link builderFor} builds this Db's own from it, and waits to do so.
+   */
+  private theCodesOwnBuilder<T extends R>(table: Table<T>, query?: Query<T>): QueryBuilder<T> | undefined {
+    return !isInstanceOf(query, QueryBuilder) || QueryBuilder.isTheCodesOwn(query)
+      ? new QueryBuilderFactory().getQueryBuilder(table, query)
+      : undefined;
+  }
+
+  /**
    * The builder a call is run with. A caller's own builder, or a query written as an object, is taken
    * as it is. A builder that was read from a text is a description of a query: the Db builds its own
    * builder from it ({@link QueryBuilder.rebuiltFrom}) before anything is added to it or written from
@@ -1007,8 +1020,9 @@ export class Db<R extends Record = Record> implements DbService<R> {
     query?: Query<T>,
     forAWrite: boolean = false
   ): Promise<QueryBuilder<T>> {
-    if (!isInstanceOf(query, QueryBuilder) || QueryBuilder.isTheCodesOwn(query)) {
-      return new QueryBuilderFactory().getQueryBuilder(table, query);
+    const theCodesOwn = this.theCodesOwnBuilder(table, query);
+    if (theCodesOwn) {
+      return theCodesOwn;
     }
 
     const queriesWithin: QueryBuilder<any>[] = [];

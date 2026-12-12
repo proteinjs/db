@@ -435,4 +435,31 @@ describe('the Db builds its own builder from a builder read from a text', () => 
     // The Db added its column queries to the caller's own builder, as it always has.
     expect(own.graph.nodes().length).toBe(4);
   });
+
+  test('a query the running code made reaches its table’s first column query in its caller’s own turn: the Db waits for nothing before it', async () => {
+    // A column query that reads who is asking (a session's user, a stack) reads it in the turn the query was made in.
+    // Only a builder read from a text is built first, which waits.
+    const first = jest.spyOn((notes.columns as any).keeper.options, 'addToQuery');
+    try {
+      const roads: (() => Promise<unknown>)[] = [
+        () => db.query(notes, { title: 'a' }),
+        () =>
+          db.query(notes, new QueryBuilder<Note>(notes.name).condition({ field: 'title', operator: '=', value: 'a' })),
+        () => db.get(notes, { title: 'a' }),
+        () => db.getRowCount(notes, { title: 'a' }),
+        () => db.delete(notes, { title: 'a' }),
+      ];
+      const askedInTheCallersTurn: number[] = [];
+      for (const road of roads) {
+        first.mockClear();
+        const running = road();
+        // Nothing has been awaited yet: what was asked by now was asked in this turn.
+        askedInTheCallersTurn.push(first.mock.calls.length);
+        await running;
+      }
+      expect(askedInTheCallersTurn).toEqual([1, 1, 1, 1, 1]);
+    } finally {
+      first.mockRestore();
+    }
+  });
 });
