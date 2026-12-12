@@ -3,6 +3,14 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [1.3.68](https://github.com/brentbahry/db/compare/@proteinjs/db-settings@1.3.67...@proteinjs/db-settings@1.3.68) (2026-12-12)
+
+**Note:** Version bump only for package @proteinjs/db-settings
+
+
+
+
+
 ## [1.3.67](https://github.com/brentbahry/db/compare/@proteinjs/db-settings@1.3.66...@proteinjs/db-settings@1.3.67) (2026-12-12)
 
 **Note:** Version bump only for package @proteinjs/db-settings

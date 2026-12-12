@@ -3,6 +3,17 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [1.64.1](https://github.com/proteinjs/db/compare/@proteinjs/db@1.64.0...@proteinjs/db@1.64.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* **db:** a query the running code made is taken with no wait ([f4e2bd7](https://github.com/proteinjs/db/commit/f4e2bd7c189fb7a0b92f541959799d2f4a9ebfad))
+
+
+
+
+
 # [1.64.0](https://github.com/proteinjs/db/compare/@proteinjs/db@1.63.2...@proteinjs/db@1.64.0) (2026-12-12)
 
 
