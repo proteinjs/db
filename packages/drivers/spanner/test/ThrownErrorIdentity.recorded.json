@@ -1,6 +1,6 @@
 {
   "source": "2c9cdbd7",
-  "clientLibrary": "7.5.0",
+  "clientLibrary": "7.21.0",
   "doors": {
     "query: refused (an unknown column)": {
       "backendSaid": "3 INVALID_ARGUMENT: Unrecognized name: no_such_column [at 1:50]\nSELECT `id` FROM `db_test_thrown_identity` WHERE `no_such_column` = @n\n                                                 ^",
@@ -44,6 +44,11 @@
                     "class": "Metadata",
                     "keys": ["content-type", "grpc-status-details-bin"]
                   }
+                },
+                "requestID": {
+                  "enumerable": true,
+                  "writable": true,
+                  "value": "(set)"
                 },
                 "stack": {
                   "enumerable": false,
@@ -155,6 +160,11 @@
                     "class": "Metadata",
                     "keys": ["content-type", "grpc-status-details-bin"]
                   }
+                },
+                "requestID": {
+                  "enumerable": true,
+                  "writable": true,
+                  "value": "(set)"
                 },
                 "stack": {
                   "enumerable": false,
@@ -372,6 +382,11 @@
                     "class": "Metadata",
                     "keys": ["content-type", "grpc-status-details-bin"]
                   }
+                },
+                "requestID": {
+                  "enumerable": true,
+                  "writable": true,
+                  "value": "(set)"
                 },
                 "rowCounts": {
                   "enumerable": true,
@@ -595,6 +610,11 @@
                     "keys": ["content-type", "grpc-status-details-bin"]
                   }
                 },
+                "requestID": {
+                  "enumerable": true,
+                  "writable": true,
+                  "value": "(set)"
+                },
                 "stack": {
                   "enumerable": false,
                   "value": "(see stack)"
@@ -701,6 +721,11 @@
             "writable": true,
             "value": "Exception occurred in retry method that was not classified as transient"
           },
+          "requestID": {
+            "enumerable": true,
+            "writable": true,
+            "value": "(set)"
+          },
           "stack": {
             "enumerable": false,
             "value": "(see stack)"
@@ -749,6 +774,11 @@
             "enumerable": true,
             "writable": true,
             "value": "Exception occurred in retry method that was not classified as transient"
+          },
+          "requestID": {
+            "enumerable": true,
+            "writable": true,
+            "value": "(set)"
           },
           "stack": {
             "enumerable": false,

@@ -62,7 +62,7 @@ class ThrownErrorFacts {
       own[name] = {
         enumerable: descriptor.enumerable,
         writable: descriptor.writable,
-        value: name === 'stack' ? '(see stack)' : this.value(descriptor.value, depth),
+        value: name === 'stack' ? '(see stack)' : name === 'requestID' ? '(set)' : this.value(descriptor.value, depth),
       };
     }
     return {
