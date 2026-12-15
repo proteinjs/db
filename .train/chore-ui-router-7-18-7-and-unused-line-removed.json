@@ -1,0 +1,7 @@
+{
+  "branch": "chore/ui-router-7-18-7-and-unused-line-removed",
+  "packages": ["ui"],
+  "suites": ["packages/ui/test/"],
+  "removes": [],
+  "notes": "NEEDS FIRST the release of @proteinjs/ui that exports humanizeName and asks react-router 7.18.7. Before this branch is published the line on @proteinjs/ui in packages/ui/package.json is raised to that release and the lock is written again by npm; until then this package does not build from the registry."
+}
