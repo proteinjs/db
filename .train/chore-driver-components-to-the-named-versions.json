@@ -57,5 +57,6 @@
     "packages/drivers/spanner/test/TransactionSafety.test.ts",
     "packages/drivers/spanner/test/WritesDeclareTheirDependencies.test.ts"
   ],
-  "removes": []
+  "removes": [],
+  "notes": "The two recordings under packages/drivers/spanner/test were taken again through @google-cloud/spanner 7.21.0 from the main's source, and each names that commit, 8ed988ea, in its own line."
 }
