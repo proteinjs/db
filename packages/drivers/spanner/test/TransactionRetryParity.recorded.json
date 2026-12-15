@@ -1,5 +1,5 @@
 {
-  "recordedFrom": "5811ffac3d235bce810460223eaa567b9f36a3a6",
+  "recordedFrom": "8ed988ea4a1d550bc5727be960587c05bfa74bb4",
   "clientLibrary": "7.21.0",
   "verdicts": {
     "dml on a transaction | abort | nothing overlapping": "the runner re-runs it after 1ms",
