@@ -1,6 +1,5 @@
 import React from 'react';
 import { Delete, Add } from '@mui/icons-material';
-import S from 'string';
 import { Typography } from '@mui/material';
 import {
   BooleanCellValue,
@@ -15,6 +14,7 @@ import {
   Table as TableComponent,
   TableLoader,
   TableProps,
+  humanizeName,
   isStatusLikeColumnName,
 } from '@proteinjs/ui';
 import {
@@ -86,7 +86,7 @@ function deleteButton<T extends Record>(table: Table<T>, label?: string): TableB
 function createButton<T extends Record>(table: Table<T>, label?: string): TableButton<T> {
   return {
     // Named for what the act IS when the table says so (an invite is sent), else the generic verb.
-    name: label ?? `Create ${S(table.name).humanize().s}`,
+    name: label ?? `Create ${humanizeName(table.name)}`,
     icon: Add,
     visibility: {
       showWhenRowsSelected: false,

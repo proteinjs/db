@@ -1,5 +1,5 @@
-import S from 'string';
 import { Table } from '@proteinjs/db';
+import { humanizeName } from '@proteinjs/ui';
 
 /**
  * Human title for a table's record collection: the humanized table name with its last word
@@ -8,7 +8,7 @@ import { Table } from '@proteinjs/db';
  * predictable rather than a full inflection library.
  */
 export function tableDisplayName(table: Table<any>): string {
-  const humanized = S(table.name).humanize().s;
+  const humanized = humanizeName(table.name);
   const words = humanized.split(' ');
   words[words.length - 1] = pluralize(words[words.length - 1]);
   return words.join(' ');

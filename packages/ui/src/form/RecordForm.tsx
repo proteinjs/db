@@ -1,5 +1,4 @@
 import React from 'react';
-import S from 'string';
 import moment from 'moment';
 import { StringUtil, isInstanceOf } from '@proteinjs/util';
 import {
@@ -11,6 +10,7 @@ import {
   checkboxField,
   dateField,
   FormButtons,
+  humanizeName,
 } from '@proteinjs/ui';
 import {
   Table,
@@ -133,7 +133,7 @@ export function RecordForm<T extends Record>({ table, record }: RecordFormProps<
 
   return (
     <Form
-      name={S(table.name).humanize().s}
+      name={humanizeName(table.name)}
       createFields={createFields()}
       fieldLayout={sectionizeFieldLayout(customizedFieldLayout)}
       buttons={
@@ -142,7 +142,7 @@ export function RecordForm<T extends Record>({ table, record }: RecordFormProps<
           : defaultFormButtons
       }
       onLoad={onLoad}
-      onLoadProgressMessage={`Loading ${S(table.name).humanize().s}`}
+      onLoadProgressMessage={`Loading ${humanizeName(table.name)}`}
     />
   );
 
@@ -352,7 +352,7 @@ export function RecordForm<T extends Record>({ table, record }: RecordFormProps<
           reload={async () => {
             const fresh = await getDbService().get(table, { id: loadedRecord.id } as any);
             if (!fresh) {
-              throw new Error(`${S(table.name).humanize().s} no longer exists`);
+              throw new Error(`${humanizeName(table.name)} no longer exists`);
             }
 
             Object.assign(loadedRecord, fresh);
@@ -583,7 +583,7 @@ export function RecordForm<T extends Record>({ table, record }: RecordFormProps<
           variant: 'text',
         },
         confirm: (fields: Fields) => ({
-          title: `Delete ${S(table.name).humanize().s}?`,
+          title: `Delete ${humanizeName(table.name)}?`,
           message: 'This permanently deletes the record.',
           confirmButtonText: 'Delete',
         }),
@@ -596,10 +596,10 @@ export function RecordForm<T extends Record>({ table, record }: RecordFormProps<
           }
 
           await getDbService().delete(table, { id: record.id } as any);
-          return `Deleted ${S(table.name).humanize().s}`;
+          return `Deleted ${humanizeName(table.name)}`;
         },
         progressMessage: (fields: Fields) => {
-          return `Deleting ${S(table.name).humanize().s}`;
+          return `Deleting ${humanizeName(table.name)}`;
         },
       },
       save: {
@@ -633,10 +633,10 @@ export function RecordForm<T extends Record>({ table, record }: RecordFormProps<
           }
 
           await getDbService().update(table, savePayload());
-          return `Saved ${S(table.name).humanize().s}`;
+          return `Saved ${humanizeName(table.name)}`;
         },
         progressMessage: (fields: Fields) => {
-          return `Saving ${S(table.name).humanize().s}`;
+          return `Saving ${humanizeName(table.name)}`;
         },
       },
       create: {
@@ -659,10 +659,10 @@ export function RecordForm<T extends Record>({ table, record }: RecordFormProps<
           }
 
           newRecord = await getDbService().insert(table, record);
-          return `Created ${S(table.name).humanize().s}`;
+          return `Created ${humanizeName(table.name)}`;
         },
         progressMessage: (fields: Fields) => {
-          return `Creating ${S(table.name).humanize().s}`;
+          return `Creating ${humanizeName(table.name)}`;
         },
       },
     };
