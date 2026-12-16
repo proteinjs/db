@@ -3,6 +3,73 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [1.39.1](https://github.com/proteinjs/db/compare/@proteinjs/db-driver-spanner@1.39.0...@proteinjs/db-driver-spanner@1.39.1) (2026-12-12)
+
+**Note:** Version bump only for package @proteinjs/db-driver-spanner
+
+
+
+
+
+# [1.39.0](https://github.com/proteinjs/db/compare/@proteinjs/db-driver-spanner@1.38.3...@proteinjs/db-driver-spanner@1.39.0) (2026-12-12)
+
+
+### Bug Fixes
+
+* **db-driver-spanner:** an aborted transaction with no retry delay from the backend is re-run after the driver's short delay, and each retried abort logs at info ([b129298](https://github.com/proteinjs/db/commit/b12929801d170ae9287bd0c28091165bc05e6f61))
+* **db-driver-spanner:** on the emulator an abort at a read reaches the runner at once, and the named delay doubles to the runner's own ceiling ([ac8f616](https://github.com/proteinjs/db/commit/ac8f616b39c6de9dace634dac9d5a97d0c13b2ab))
+* **db:** a write's wait asks each declared row's table for its own service door ([4075447](https://github.com/proteinjs/db/commit/40754477c0b16978e85805f73c96c4b42e7795f9))
+
+
+### Features
+
+* **db:** a column can refuse an update before it is written ([31756f5](https://github.com/proteinjs/db/commit/31756f56acb788a480ed5074bd4d38e127c43c93))
+
+
+
+
+
+## [1.38.3](https://github.com/proteinjs/db/compare/@proteinjs/db-driver-spanner@1.38.2...@proteinjs/db-driver-spanner@1.38.3) (2026-11-26)
+
+
+### Bug Fixes
+
+* **db:** a write's wait counts a row its caller can reach as a writer ([e780f73](https://github.com/proteinjs/db/commit/e780f732651315a1bc49a0683a6d4c8af6d521f0))
+
+
+
+
+
+## [1.38.2](https://github.com/proteinjs/db/compare/@proteinjs/db-driver-spanner@1.38.1...@proteinjs/db-driver-spanner@1.38.2) (2026-11-24)
+
+
+### Bug Fixes
+
+* **db:** a transaction runs the operations a transaction queues and no other ([89f5ed8](https://github.com/proteinjs/db/commit/89f5ed821c3f165c733ee3c05231e2e6cd8bba41))
+
+
+
+
+
+## [1.38.1](https://github.com/proteinjs/db/compare/@proteinjs/db-driver-spanner@1.38.0...@proteinjs/db-driver-spanner@1.38.1) (2026-11-21)
+
+**Note:** Version bump only for package @proteinjs/db-driver-spanner
+
+
+
+
+
+# [1.38.0](https://github.com/proteinjs/db/compare/@proteinjs/db-driver-spanner@1.37.1...@proteinjs/db-driver-spanner@1.38.0) (2026-11-20)
+
+
+### Features
+
+* **db:** a table may declare that its rows leave by age ([704f47b](https://github.com/proteinjs/db/commit/704f47b90c85415f39130ca2b46d63c296eb3455))
+
+
+
+
+
 ## [1.37.1](https://github.com/proteinjs/db/compare/@proteinjs/db-driver-spanner@1.37.0...@proteinjs/db-driver-spanner@1.37.1) (2026-11-06)
 
 **Note:** Version bump only for package @proteinjs/db-driver-spanner

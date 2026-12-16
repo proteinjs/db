@@ -3,6 +3,86 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [1.12.2](https://github.com/proteinjs/db/compare/@proteinjs/db-file@1.12.1...@proteinjs/db-file@1.12.2) (2026-12-12)
+
+**Note:** Version bump only for package @proteinjs/db-file
+
+
+
+
+
+## [1.12.1](https://github.com/proteinjs/db/compare/@proteinjs/db-file@1.12.0...@proteinjs/db-file@1.12.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* **file:** a file's bytes go out as a picture, a film, a sound, or a download ([0bf8020](https://github.com/proteinjs/db/commit/0bf80207e7867f683f3b93c620a7e630f2b9813e))
+* **file:** a file's update that saves nothing says so ([660ad7e](https://github.com/proteinjs/db/commit/660ad7e6d47d5f6f8025f91f35ce1cb32249b74a))
+* **file:** what a file's row names is the library's to write ([ad2f6ed](https://github.com/proteinjs/db/commit/ad2f6edc30ecb17e1f275fa02aa7684543ce623b))
+
+
+
+
+
+# [1.12.0](https://github.com/proteinjs/db/compare/@proteinjs/db-file@1.11.11...@proteinjs/db-file@1.12.0) (2026-11-29)
+
+
+### Bug Fixes
+
+* **db-file:** a file's derived files are deleted after the file's own delete, in the durable step ([5b9e299](https://github.com/proteinjs/db/commit/5b9e299c75b0508e97822db8d3a92e071f9d5279))
+
+
+### Features
+
+* **db-file:** a byte delete that is still owed is written down and finished by a sweep ([f001fd0](https://github.com/proteinjs/db/commit/f001fd09f5e0b5e51bf0cb10dce21c53b6dbf9b3))
+
+
+
+
+
+## [1.11.11](https://github.com/proteinjs/db/compare/@proteinjs/db-file@1.11.10...@proteinjs/db-file@1.11.11) (2026-11-29)
+
+
+### Bug Fixes
+
+* **db-file:** a file's stored bytes are deleted only after the delete of its row is durable ([4ad149e](https://github.com/proteinjs/db/commit/4ad149eec98416c45cdbd76c180ace2b056ed635))
+
+
+
+
+
+## [1.11.10](https://github.com/proteinjs/db/compare/@proteinjs/db-file@1.11.9...@proteinjs/db-file@1.11.10) (2026-11-26)
+
+**Note:** Version bump only for package @proteinjs/db-file
+
+
+
+
+
+## [1.11.9](https://github.com/proteinjs/db/compare/@proteinjs/db-file@1.11.8...@proteinjs/db-file@1.11.9) (2026-11-24)
+
+**Note:** Version bump only for package @proteinjs/db-file
+
+
+
+
+
+## [1.11.8](https://github.com/proteinjs/db/compare/@proteinjs/db-file@1.11.7...@proteinjs/db-file@1.11.8) (2026-11-21)
+
+**Note:** Version bump only for package @proteinjs/db-file
+
+
+
+
+
+## [1.11.7](https://github.com/proteinjs/db/compare/@proteinjs/db-file@1.11.6...@proteinjs/db-file@1.11.7) (2026-11-20)
+
+**Note:** Version bump only for package @proteinjs/db-file
+
+
+
+
+
 ## [1.11.6](https://github.com/proteinjs/db/compare/@proteinjs/db-file@1.11.5...@proteinjs/db-file@1.11.6) (2026-11-06)
 
 **Note:** Version bump only for package @proteinjs/db-file

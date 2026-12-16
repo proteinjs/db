@@ -1,5 +1,6 @@
 import { Loadable, SourceRepository } from '@proteinjs/reflection';
-import { File } from './tables/FileTable';
+// A type alone: the file table reads this module's list of kinds, and a value read back would be a cycle.
+import type { File } from './tables/FileTable';
 
 /**
  * The kinds of derived File a file can carry — each a seat on the row (`File.preview`,
@@ -8,6 +9,12 @@ import { File } from './tables/FileTable';
  */
 export type FileVariantKind = 'preview' | 'stage';
 
+/**
+ * Every kind, in ONE list: `FileStorage.deriveVariants` makes each, and `FileTable.derivedFileColumns`
+ * is built from it, so a kind added here is made, dropped when the original's bytes change and
+ * deleted with the original with no second list to edit; the type checker asks for its column on
+ * `File`.
+ */
 export const FILE_VARIANT_KINDS: readonly FileVariantKind[] = ['preview', 'stage'];
 
 /**

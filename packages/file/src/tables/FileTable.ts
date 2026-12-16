@@ -8,6 +8,7 @@ import {
   DateColumn,
 } from '@proteinjs/db';
 import { ScopedRecord, withScopedRecordColumns, createScopedIndex } from '@proteinjs/user';
+import { FILE_VARIANT_KINDS, FileVariantKind } from '../FileVariantMaker';
 
 const FILE_TABLE_NAME = 'file';
 
@@ -18,13 +19,15 @@ export interface File extends ScopedRecord {
   /**
    * Optional preview — another `File` (stored the same way, in GCS) used as a preview/thumbnail of
    * this file's content, e.g. a recording GIF's preview frame. A reference, not an inline blob, so
-   * the bytes stay out of the DB row (consistent with the storage model); deleted with this file.
+   * the bytes stay out of the DB row (consistent with the storage model); deleted with this file
+   * ({@link FileTable.derivedFileColumns}).
    *
    * A VARIANT — one of the derived Files of this file the {@link FileVariantMaker} seam makes
    * (`preview`, `stage`): the same lifecycle for each — named here, made once (at ingest with the
    * bytes in hand, or lazily on the first request through `FileStorage.getVariant`), dropped when
-   * this file's bytes change (`FileStorage.updateFileData`), deleted with this file (cascade),
-   * readable by whoever can read this file (`variantOf`), and carrying this file's provenance
+   * this file's bytes change (`FileStorage.updateFileData`), deleted with this file once its own
+   * delete is durable ({@link FileTable.derivedFileColumns}), readable by whoever can read this
+   * file (`variantOf`), and carrying this file's provenance
    * ({@link FileTable.provenanceColumns}) and what its pixels are ({@link FileTable.renditionColumns})
    * — a rendition's provenance is its original's, and a rendition of a see-through picture is
    * see-through.
@@ -44,7 +47,8 @@ export interface File extends ScopedRecord {
    * scope, or a row the shared-content leg vouches for) can read the variant by its own id, even
    * when no content row names the variant (a variant derived after the content was placed). Never
    * set on a `copyForOthers` copy, whose own id is reachable by nobody but the owner. No cascade
-   * in either direction: the original's own reference (`preview`/`stage`) deletes the variant.
+   * in either direction: a variant is deleted with its original because the original's row names
+   * it (`preview`/`stage`, {@link FileTable.derivedFileColumns}).
    */
   variantOf?: Reference<File> | null;
   /**
@@ -53,7 +57,8 @@ export interface File extends ScopedRecord {
    * time a non-owner reads the bytes, named here so every later read serves it without remaking
    * it. `null`/absent means no copy has been made yet: the next non-owner read makes one when the
    * maker applies to this file, and serves the original when it does not. Dropped when the
-   * original's bytes change (`FileStorage.updateFileData`) and deleted with this file (cascade).
+   * original's bytes change (`FileStorage.updateFileData`) and deleted with this file once its
+   * own delete is durable ({@link FileTable.derivedFileColumns}).
    * The owner is never served it — their own scoped read serves the original. Carries this
    * file's provenance ({@link FileTable.provenanceColumns}) and what its pixels are
    * ({@link FileTable.renditionColumns}), as every derived File does.
@@ -163,6 +168,25 @@ export class FileTable extends Table<File> {
    */
   static readonly renditionColumns: ReadonlyArray<keyof File> = ['transparent'];
 
+  /**
+   * The columns that name a DERIVED File of the row: the copy for others (`copyForOthers`) and
+   * each kind of variant the {@link FileVariantMaker} can make (`preview`, `stage`). ONE list, the
+   * table's own, built from the maker's list of kinds (`FILE_VARIANT_KINDS`): a kind that is made
+   * is dropped and deleted too, with no second list to edit. Its two readers walk the Files these
+   * columns name: `FileStorage` drops them when the row's bytes change, and
+   * `FileStorageTableWatcher` deletes them once the delete of the row is durable.
+   *
+   * NONE OF THESE COLUMNS CASCADES. A cascade deletes what a column names before the table's
+   * watchers are asked about the row's own delete, so a delete a watcher then refuses, or keeps
+   * the row out of, leaves a row that names derived Files that are gone. Deleted in the step that
+   * follows a durable delete, a derived File goes only when its file has, and stays with a file
+   * that stays.
+   */
+  static readonly derivedFileColumns: ReadonlyArray<'copyForOthers' | FileVariantKind> = [
+    'copyForOthers',
+    ...FILE_VARIANT_KINDS,
+  ];
+
   public name = FILE_TABLE_NAME;
   public auth: Table<File>['auth'] = {
     db: {
@@ -176,14 +200,14 @@ export class FileTable extends Table<File> {
     name: new StringColumn('name'),
     type: new StringColumn('type'),
     size: new IntegerColumn('size'),
-    // Self-reference (the preview is itself a File). cascadeDelete: removing a file removes its preview.
-    preview: new ReferenceColumn<File>('preview', FILE_TABLE_NAME, true),
-    // Self-reference (the stage variant is itself a File). cascadeDelete: removing a file removes its stage variant.
-    stage: new ReferenceColumn<File>('stage', FILE_TABLE_NAME, true),
-    // Self-reference (a variant names its original). No cascade: the original's own reference deletes the variant.
+    // Self-reference (the preview is itself a File). No cascade: a derived file column (`derivedFileColumns`).
+    preview: new ReferenceColumn<File>('preview', FILE_TABLE_NAME, false),
+    // Self-reference (the stage variant is itself a File). No cascade: a derived file column (`derivedFileColumns`).
+    stage: new ReferenceColumn<File>('stage', FILE_TABLE_NAME, false),
+    // Self-reference (a variant names its original). No cascade: a variant goes because its original's row names it.
     variantOf: new ReferenceColumn<File>('variant_of', FILE_TABLE_NAME, false),
-    // Self-reference (the copy is itself a File). cascadeDelete: removing a file removes the copy others were served.
-    copyForOthers: new ReferenceColumn<File>('copy_for_others', FILE_TABLE_NAME, true),
+    // Self-reference (the copy is itself a File). No cascade: a derived file column (`derivedFileColumns`).
+    copyForOthers: new ReferenceColumn<File>('copy_for_others', FILE_TABLE_NAME, false),
     width: new IntegerColumn('width'),
     height: new IntegerColumn('height'),
     durationMs: new IntegerColumn('duration_ms'),
@@ -206,4 +230,7 @@ export class FileTable extends Table<File> {
   public indexes = [createScopedIndex<File>({ columns: ['contentHash'], name: 'file_content_hash_idx' })];
   // No cascadeDeleteReferences for FileData: byte cleanup (FileData rows included) is owned by
   // FileStorageDriver.deleteFile, invoked for every file-row delete by FileStorageTableWatcher.
+  // No deleteRowsOlderThan, ever: a file's rows are never removed by age. The database deletes such
+  // a row itself and no watcher is told, so the row's stored bytes and its derived Files would be
+  // left; and with no column here that cascades, nothing at table load refuses the declaration.
 }

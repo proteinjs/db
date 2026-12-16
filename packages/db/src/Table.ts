@@ -148,6 +148,41 @@ export abstract class Table<T extends Record> implements Loadable, CustomSeriali
    * at table load.
    */
   public retiredIndexes: string[] = [];
+  /**
+   * ROWS THAT LEAVE BY AGE. The database itself deletes a row of this table once the time in `column`
+   * is more than `days` days old (Spanner: the table's row deletion policy,
+   * `OLDER_THAN(column, INTERVAL days DAY)`). Declare it on a table of temporary rows that nothing
+   * else would ever remove, and that may go the moment they are that old.
+   *
+   * - `column` is a declared time column of the table (`created` is every record's own); `days` is
+   *   a whole number of days, 1 or more. A row leaves at `days` days at the earliest and usually
+   *   within about three days after; a row whose `column` is null never leaves.
+   * - THE SCHEMA SYNC ONLY EVER ADDS IT: with the table at create, and to a live table that carries
+   *   none (a table that stood before its declaration; a database restored from a backup, which
+   *   comes back without any). An age-out that STANDS is never changed or removed by a start: where
+   *   the live one is not the declared one the sync names both and leaves it as it stands, so a build
+   *   rolled back to never changes the column or the days of an age-out that stands.
+   * - CHANGING THE DAYS OR THE COLUMN is one statement in a migration, shipped with the declaration
+   *   it matches (Spanner: `ALTER TABLE t REPLACE ROW DELETION POLICY (OLDER_THAN(column, INTERVAL
+   *   days DAY))`). The migration reads first whether one stands: a restored database carries none,
+   *   refuses that statement, and gets the declared one from the sync's ADD.
+   * - STOPPING ONE TAKES TWO RELEASES. Any build that still declares it ADDS it back at its start to
+   *   a table that carries none: a rollback, or an older build's server starting during a rolling
+   *   deploy. So the first release removes the declaration, and a later one's migration drops the
+   *   age-out (Spanner: `ALTER TABLE t DROP ROW DELETION POLICY`) only once no build that declares
+   *   it can start again. Nothing in the database tells an older build that an age-out was stopped
+   *   on purpose.
+   * - Undeclared (the default): the sync neither reads nor changes the table's age-out. Removing a
+   *   declaration therefore leaves the database deleting as before.
+   *
+   * THE DATABASE DELETES THE ROW, not this library: no cascade, no column `beforeDelete`, no table
+   * watcher runs for it. A table whose own declaration gives a delete such work
+   * (`cascadeDeleteReferences`, a column with `beforeDelete`, a searchable encrypted column) is
+   * refused at table load, and so is a declaration on a driver whose database has no age-out of its
+   * own (MariaDB through knex): its rows would never leave. A table that another table's reference
+   * column points at cannot carry one either: there the database itself refuses the statement.
+   */
+  public deleteRowsOlderThan?: { column: keyof T & string; days: number };
   /** When records are deleted, delete records having references pointing to deleted records */
   public cascadeDeleteReferences: () => { table: string; referenceColumn: string }[] = () => [];
   /** Options for configuring SourceRecords (see {@link SourceRecordOptions}) */
@@ -349,6 +384,31 @@ export type EncryptedColumnConfig = {
   sortKey?: { revealPrefix: number };
 };
 
+/**
+ * Which rows an update writes, as a column's step before the write is handed them
+ * (`ColumnOptions.onBeforeUpdate`).
+ */
+export type UpdateRows = {
+  /**
+   * The id of the one row the update names, when it names its row by id: the record's own id, or a
+   * query written as an object that holds a string id. An update that names its rows by a builder,
+   * or by an object that holds no id, has none.
+   */
+  id?: string;
+  /**
+   * The update's own conditions: the caller's query, or the record's id, with the columns' queries
+   * for a write as this Db's caller. It is the update's own builder, so what a step adds at its
+   * root is ANDed into the conditions the update's rows are chosen by: a step narrows the rows an
+   * update writes here. Where the update is one statement, that is the statement's own WHERE, and
+   * the narrowing and the write are one. An update that writes an encrypted column chooses its rows
+   * by a read under these conditions and writes the rows it read, by id (ciphertext is written per
+   * row owner): there what a step adds rules the read. A condition a step adds is used as it is
+   * written: the columns' own query transforms have run by then, so a condition on an encrypted
+   * column would be compared with what is stored.
+   */
+  conditions: QueryBuilder<any>;
+};
+
 export type ColumnOptions = {
   unique?: { unique: boolean; indexName?: string };
   /**
@@ -393,6 +453,24 @@ export type ColumnOptions = {
    * this a client-path update could reassign a row into another user's scope).
    */
   immutable?: boolean | ((runAsSystem: boolean) => boolean);
+  /**
+   * This column says whose row it is (a scoped table's scope column). Where the table that holds a cascading
+   * reference (`ReferenceColumn`, `ReferenceArrayColumn` or `DynamicReferenceColumn` with `cascadeDelete`) and
+   * the table it names each have such a column, a delete made as the system removes, with each holder, only
+   * the rows it names whose column holds that holder's own value; a holder whose value is null takes the rows
+   * whose value is null. The option changes nothing else: a cascade made for a person is as it was (which rows
+   * a person may delete in the referenced table is that table's own door and its columns' `addToQuery`), and
+   * so is a cascade where either table has no such column.
+   *
+   * - One column per table: a table that marks two is refused when a cascade reads it.
+   * - A plain stored value, the same kind in both tables (a string or a number, compared as it is read): a
+   *   value that is an object is refused when a cascade reads it.
+   * - The holder is read with this column: a delete made as the system whose query leaves it out is refused
+   *   where the holder names a row of a table that has such a column too.
+   * - Not the key owner of an encrypted column (`DbEncryptionConfig.resolveKeyOwner`: whose data key seals a
+   *   cell). In a scoped table both come to the row's scope by default.
+   */
+  owner?: boolean;
   /** Add conditions to query; called on every query of this table */
   addToQuery?: (qb: QueryBuilder, runAsSystem: boolean, operation: 'read' | 'write' | 'delete') => Promise<void>;
   /**
@@ -411,6 +489,19 @@ export type ColumnOptions = {
    */
   onAfterInsert?: (table: Table<any>, insertObj: any & Record, runAsSystem: boolean) => Promise<void>;
   /**
+   * Called before an update's DML runs, after `updateValue`s and before-update table watchers, with
+   * the payload as it will be written. The update-side twin of `onBeforeInsert`: it runs where
+   * updates execute (`Db.update`, which `updateArrayMembership` and `updatePreserving` end in), once
+   * per update whichever rows the update selects, and on every update of the table — a column reads
+   * the payload to see whether the update concerns it (a field the payload leaves `undefined` is not
+   * being written). Throw to refuse the update: its own statement is not issued. The before-update
+   * table watchers have run by then, and what they wrote themselves stands outside a transaction.
+   *
+   * `rows` says which rows the update writes ({@link UpdateRows}): the id of its one row when it
+   * names its row by id, and its own conditions, which a step may add to.
+   */
+  onBeforeUpdate?: (table: Table<any>, updateObj: any, runAsSystem: boolean, rows: UpdateRows) => Promise<void>;
+  /**
    * Called after an id-targeted SINGLE-ROW filtered write (update or delete) on this table matched
    * ZERO rows in a NON-system context. A column that narrows row visibility by capability (e.g.
    * `SharedRecord`'s permission subquery) implements this to turn a silent 0 — which the caller
@@ -421,12 +512,17 @@ export type ColumnOptions = {
    * Scope is deliberately narrow: only single-row id targets fire it, so a legitimate multi-row
    * filtered write that matches nothing is never mis-flagged, and system-context maintenance
    * writes never reach it.
+   *
+   * `record` is the payload of the update that matched nothing, as it was to be written. A delete
+   * has none, and neither has a write whose own read found no row before its payload was made (a
+   * preserving update or a change of membership that finds no row to write).
    */
   onZeroRowFilteredWrite?: (
     table: Table<any>,
     id: string,
     operation: 'write' | 'delete',
-    runAsSystem: boolean
+    runAsSystem: boolean,
+    record?: any
   ) => Promise<void>;
   ui?: {
     hidden?: boolean;

@@ -3,6 +3,54 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [0.2.45](https://github.com/proteinjs/db/compare/@proteinjs/db-encryption-driver-gcp-kms@0.2.44...@proteinjs/db-encryption-driver-gcp-kms@0.2.45) (2026-12-12)
+
+**Note:** Version bump only for package @proteinjs/db-encryption-driver-gcp-kms
+
+
+
+
+
+## [0.2.44](https://github.com/proteinjs/db/compare/@proteinjs/db-encryption-driver-gcp-kms@0.2.43...@proteinjs/db-encryption-driver-gcp-kms@0.2.44) (2026-12-12)
+
+**Note:** Version bump only for package @proteinjs/db-encryption-driver-gcp-kms
+
+
+
+
+
+## [0.2.43](https://github.com/proteinjs/db/compare/@proteinjs/db-encryption-driver-gcp-kms@0.2.42...@proteinjs/db-encryption-driver-gcp-kms@0.2.43) (2026-11-26)
+
+**Note:** Version bump only for package @proteinjs/db-encryption-driver-gcp-kms
+
+
+
+
+
+## [0.2.42](https://github.com/proteinjs/db/compare/@proteinjs/db-encryption-driver-gcp-kms@0.2.41...@proteinjs/db-encryption-driver-gcp-kms@0.2.42) (2026-11-24)
+
+**Note:** Version bump only for package @proteinjs/db-encryption-driver-gcp-kms
+
+
+
+
+
+## [0.2.41](https://github.com/proteinjs/db/compare/@proteinjs/db-encryption-driver-gcp-kms@0.2.40...@proteinjs/db-encryption-driver-gcp-kms@0.2.41) (2026-11-21)
+
+**Note:** Version bump only for package @proteinjs/db-encryption-driver-gcp-kms
+
+
+
+
+
+## [0.2.40](https://github.com/proteinjs/db/compare/@proteinjs/db-encryption-driver-gcp-kms@0.2.39...@proteinjs/db-encryption-driver-gcp-kms@0.2.40) (2026-11-20)
+
+**Note:** Version bump only for package @proteinjs/db-encryption-driver-gcp-kms
+
+
+
+
+
 ## [0.2.39](https://github.com/proteinjs/db/compare/@proteinjs/db-encryption-driver-gcp-kms@0.2.38...@proteinjs/db-encryption-driver-gcp-kms@0.2.39) (2026-11-06)
 
 **Note:** Version bump only for package @proteinjs/db-encryption-driver-gcp-kms

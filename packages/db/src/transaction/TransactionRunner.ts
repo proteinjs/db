@@ -1,5 +1,8 @@
 import { Logger } from '@proteinjs/logger';
+import { Service, ServiceError } from '@proteinjs/service';
+import { UserAuth } from '@proteinjs/user-auth';
 import { isInstanceOf } from '@proteinjs/util';
+import { TableServiceAuth } from '../auth/TableServiceAuth';
 import { Db, getDb } from '../Db';
 import { Column, Table, getColumnPropertyName, tableByName } from '../Table';
 // After Table: Columns ↔ Table ↔ Record load in a cycle that resolves only when Record is entered
@@ -12,7 +15,10 @@ import {
   TransactionRunOptions,
   getTransactionRunnerService,
 } from '../services/TransactionRunnerService';
-import { Operation } from './Transaction';
+import { Operation, TRANSACTION_OPERATIONS } from './Transaction';
+
+/** A row a request declares it depends on, as the wait reads it: its id, and the table(s) the operations reference it in. */
+type DeclaredRow = { id: string; tables: Table<any>[] };
 
 export const getTransactionRunner = () =>
   typeof self === 'undefined' ? new TransactionRunner() : (getTransactionRunnerService() as TransactionRunner);
@@ -31,11 +37,32 @@ export const getTransactionRunner = () =>
  * exist AND be visible to the caller (a read as the caller sees a row exactly when the caller's
  * grant on its scope has committed), then runs the operations. A row that never appears fails the
  * request with a plain clause.
+ *
+ * THE RUNNER RUNS THE OPERATIONS A `Transaction` QUEUES AND NO OTHER (`TRANSACTION_OPERATIONS`, declared
+ * beside the `Operation` type that names them). A request whose operations are not a list, or that
+ * holds one of another name or with no list of arguments, is refused whole and up front with a plain
+ * clause: no row is waited for, no transaction is opened, and none of its operations runs.
+ *
+ * A PERSON'S TRANSACTION IS HELD, OPERATION BY OPERATION, TO EACH TABLE'S OWN SERVICE DOOR, as the table
+ * service holds the same call made alone (`TableServiceAuth`, the gate of the `Db` class's own service): the
+ * door the table's `auth.service` declares for that operation, and the columns the table closes to a
+ * service write (`serviceProtectedColumns`). One operation its door refuses refuses the whole request, in
+ * the door's own words, before anything of it runs. A transaction the server's own code runs in process
+ * (`Transaction.run` on the server) is not a service call: like every server-side write it answers to the
+ * database doors alone.
+ *
+ * A ROW A PERSON'S TRANSACTION DECLARES IT DEPENDS ON IS READ BY THE WAIT, AND THE REQUEST IS HELD TO THE SERVICE
+ * DOOR, FOR A QUERY, OF EVERY TABLE SUCH A ROW IS READ FROM (asked as the table service asks it of a `get` of
+ * the row by its id): the table of the operation that targets the row; for a row an insert names through a
+ * reference column, the table that column names, or the table the record names beside it. One declared row
+ * whose table's door refuses the person refuses the whole request, in the door's own words, before the wait
+ * reads anything. Past that door the wait asks what it asks for any caller (`Db.canReach`): whether the row is
+ * there for them as a reader, then, of a caller the table's Db door admits to update it, as its writer.
  */
 export class TransactionRunner implements TransactionRunnerService {
-  public serviceMetadata = {
+  public serviceMetadata: Service['serviceMetadata'] = {
     auth: {
-      allUsers: true,
+      canAccess: (methodName, args) => TransactionRunner.mayBeCalled(methodName, args),
     },
   };
 
@@ -45,8 +72,14 @@ export class TransactionRunner implements TransactionRunnerService {
   private logger = new Logger({ name: this.constructor.name });
 
   async run(ops: Operation<any>[], options?: TransactionRunOptions): Promise<void> {
+    if (!TransactionRunner.areQueuedOperations(ops)) {
+      throw new Error(
+        `TransactionRunner: a transaction runs only the operations a transaction queues (${TRANSACTION_OPERATIONS.join(', ')}) — the write was not run`
+      );
+    }
+
     const db = getDb();
-    const afterRows = options?.afterRows ?? [];
+    const afterRows = TransactionRunner.afterRowsOf(options);
     if (afterRows.length > 0) {
       await this.awaitRows(ops, afterRows);
     }
@@ -69,6 +102,10 @@ export class TransactionRunner implements TransactionRunnerService {
    * takes its measure from there — one owner for the number, configured with the database — not
    * from a number of its own. A write that waits here holds one request and a poll, nothing else.
    *
+   * A row is there when the caller can reach it (`Db.canReach`): as a reader, or, when that read
+   * answers nothing, as a writer of it. A table may hide from a read a row it leaves open to a write,
+   * and what waits here is a write. Both questions are asked as the caller, never as the system.
+   *
    * Each poll is a single-use strong read outside any transaction, so a commit is seen the moment
    * it lands; the interval starts short and backs off so a dependency landing in hundreds of
    * milliseconds is caught within tens.
@@ -80,22 +117,12 @@ export class TransactionRunner implements TransactionRunnerService {
       );
     }
 
-    const tablesById = TransactionRunner.rowsTheOperationsReference(ops);
-    const unknown = afterRows.filter((id) => !tablesById.has(id));
-    if (unknown.length > 0) {
-      throw new Error(
-        `TransactionRunner: afterRows names rows none of the operations reference (${unknown.join(', ')}) — the write was not run`
-      );
-    }
-
+    /** Per declared id, the (table, id) rows still absent. */
+    let waiting = TransactionRunner.declaredRows(ops, afterRows);
     const db = getDb();
     const boundMs = Db.getDefaultDbDriver().getOperationDeadlineMs();
     const started = Date.now();
     const deadline = started + boundMs;
-    /** Per declared id, the (table, id) rows still absent. */
-    let waiting: { id: string; tables: Table<any>[] }[] = afterRows
-      .filter((id, index) => afterRows.indexOf(id) === index)
-      .map((id) => ({ id, tables: tablesById.get(id)!.slice() }));
     let interval = TransactionRunner.FIRST_POLL_INTERVAL_MS;
     let polls = 0;
     for (;;) {
@@ -103,7 +130,7 @@ export class TransactionRunner implements TransactionRunnerService {
       for (const row of waiting) {
         const stillAbsent: Table<any>[] = [];
         for (const table of row.tables) {
-          if (!(await db.get(table, { id: row.id } as any))) {
+          if (!(await db.canReach(table, row.id))) {
             stillAbsent.push(table);
           }
         }
@@ -137,6 +164,88 @@ export class TransactionRunner implements TransactionRunnerService {
       await new Promise((resolve) => setTimeout(resolve, Math.min(interval, deadline - now)));
       interval = Math.min(interval * 2, TransactionRunner.MAX_POLL_INTERVAL_MS);
     }
+  }
+
+  /**
+   * Whether the service layer may run a call for the session's person: `run` alone, for a signed-in person,
+   * each operation admitted by its own table's service door (`TableServiceAuth`, which answers a refusal in
+   * the door's own words), and each row the request declares it depends on admitted by the door of every
+   * table the wait reads it from, as a `get` of that row by its id (`declaredRows`, the wait's own reading
+   * of the request). A declaration `declaredRows` refuses is refused here in the same words. A request that
+   * is not operations a `Transaction` queues is left to `run`, which refuses it by its own clause.
+   */
+  private static mayBeCalled(methodName: string, args: any[]): boolean {
+    if (methodName !== 'run' || !UserAuth.isLoggedIn()) {
+      return false;
+    }
+
+    const ops: unknown = args?.[0];
+    if (!TransactionRunner.areQueuedOperations(ops)) {
+      return true;
+    }
+
+    const tableServiceAuth = new TableServiceAuth();
+    if (!ops.every((op) => tableServiceAuth.canAccess(op.name, op.args))) {
+      return false;
+    }
+
+    let declared: DeclaredRow[];
+    try {
+      declared = TransactionRunner.declaredRows(ops, TransactionRunner.afterRowsOf(args[1]));
+    } catch (error) {
+      throw new ServiceError(error instanceof Error ? error.message : String(error));
+    }
+
+    return declared.every((row) =>
+      row.tables.every((table) => tableServiceAuth.canAccess('get', [table, { id: row.id }]))
+    );
+  }
+
+  /** The ids a request declares it depends on (`TransactionRunOptions.afterRows`), as `run` is handed them. */
+  private static afterRowsOf(options: unknown): string[] {
+    return (options as TransactionRunOptions | null | undefined)?.afterRows ?? [];
+  }
+
+  /**
+   * The rows a request declares it depends on, as the wait reads them: each declared id once, with the table(s)
+   * the operations reference it in (`rowsTheOperationsReference`). A request that declares none has none; a
+   * declared id none of the operations reference is refused by a plain clause. The wait and the service's gate
+   * both take the rows from here, so the tables whose doors the gate asks are the tables the wait reads.
+   */
+  private static declaredRows(ops: Operation<any>[], afterRows: string[]): DeclaredRow[] {
+    if (!(afterRows.length > 0)) {
+      return [];
+    }
+
+    const tablesById = TransactionRunner.rowsTheOperationsReference(ops);
+    const unknown = afterRows.filter((id) => !tablesById.has(id));
+    if (unknown.length > 0) {
+      throw new Error(
+        `TransactionRunner: afterRows names rows none of the operations reference (${unknown.join(', ')}) — the write was not run`
+      );
+    }
+
+    return afterRows
+      .filter((id, index) => afterRows.indexOf(id) === index)
+      .map((id) => ({ id, tables: tablesById.get(id)!.slice() }));
+  }
+
+  /**
+   * Whether a request's operations are ones a `Transaction` queues: a list, each entry named by one of
+   * `TRANSACTION_OPERATIONS` with its arguments in a list.
+   */
+  private static areQueuedOperations(ops: unknown): ops is Operation<any>[] {
+    return (
+      Array.isArray(ops) &&
+      ops.every((op) => {
+        const { name, args } = (op ?? {}) as { name?: unknown; args?: unknown };
+        return (
+          typeof name === 'string' &&
+          (TRANSACTION_OPERATIONS as readonly string[]).indexOf(name) !== -1 &&
+          Array.isArray(args)
+        );
+      })
+    );
   }
 
   /**

@@ -1,4 +1,4 @@
-import { Db, Table, getDbAsSystem } from '@proteinjs/db';
+import { Db, Table, TableWatcher, getDbAsSystem } from '@proteinjs/db';
 import { SpannerDriver } from '@proteinjs/db-driver-spanner';
 import { SpannerEmulatorProvisioner, getDropTestTable } from '@proteinjs/db-driver-spanner/test';
 import { Session, type SessionData, type SessionDataStorage } from '@proteinjs/server-api';
@@ -39,8 +39,11 @@ export class FileTestEnvironment {
     instanceName: 'proteinjs-test',
     databaseName: 'test',
   });
+  /** The library's own watcher of the file table, as the Db runs it: a suite reaches its steps through here. */
+  readonly fileStorageTableWatcher = new FileStorageTableWatcher();
   private dropTestTable = getDropTestTable(this.spannerDriver);
   private userRepo = new UserRepo();
+  private actingAs?: User;
 
   async beforeAll() {
     // The emulator wipes its in-memory instances on any container restart (and CI service
@@ -57,7 +60,7 @@ export class FileTestEnvironment {
     // cascade machinery resolves through (`tableByName`) must be seeded explicitly.
     objectCache['@proteinjs/db/Table'] = [...Object.values(userTables), ...Object.values(fileTables)] as unknown[];
     // The byte-deletion seam under test: prod loads it from the generated source graph.
-    objectCache['@proteinjs/db/TableWatcher'] = [new FileStorageTableWatcher()];
+    objectCache['@proteinjs/db/TableWatcher'] = [this.fileStorageTableWatcher];
     // The shared-content reachability seam getFile consults on a scoped-read miss (prod loads
     // implementations from the generated source graph; a graph-less harness lookup THROWS).
     // Default: no registered resolvers. Suites exercising the seam overwrite this entry.
@@ -90,6 +93,14 @@ export class FileTestEnvironment {
     (FileStorage as unknown as FileStorageInternals).driver = undefined;
   }
 
+  /**
+   * Add `watcher` to the table watchers the Db runs, after the library's own. Call it before the
+   * suite's first Db operation: the Db reads its tables' watchers once per process.
+   */
+  addTableWatcher(watcher: TableWatcher<any>) {
+    this.objectCache()['@proteinjs/db/TableWatcher'].push(watcher);
+  }
+
   /** Insert a user row (as system) and return it. */
   async createUser(args: { name: string; email: string; roles?: string[] }): Promise<User> {
     return await getDbAsSystem().insert(userTables.User, {
@@ -103,7 +114,23 @@ export class FileTestEnvironment {
 
   /** Seed the session cache with `user` — the identity service calls and scoped db ops run under. */
   actAs(user: User) {
+    this.actingAs = user;
     this.userRepo.setUser(user);
+  }
+
+  /**
+   * Run `act` with no user in the session, as a timer's tick runs outside any request, then act as
+   * the earlier user again.
+   */
+  async asNobody<T>(act: () => Promise<T>): Promise<T> {
+    Session.setData({ sessionId: 'test-session', user: 'guest', data: {} });
+    try {
+      return await act();
+    } finally {
+      if (this.actingAs) {
+        this.userRepo.setUser(this.actingAs);
+      }
+    }
   }
 
   private objectCache(): Record<string, unknown[]> {

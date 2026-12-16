@@ -3,6 +3,54 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [1.3.68](https://github.com/brentbahry/db/compare/@proteinjs/db-settings@1.3.67...@proteinjs/db-settings@1.3.68) (2026-12-12)
+
+**Note:** Version bump only for package @proteinjs/db-settings
+
+
+
+
+
+## [1.3.67](https://github.com/brentbahry/db/compare/@proteinjs/db-settings@1.3.66...@proteinjs/db-settings@1.3.67) (2026-12-12)
+
+**Note:** Version bump only for package @proteinjs/db-settings
+
+
+
+
+
+## [1.3.66](https://github.com/brentbahry/db/compare/@proteinjs/db-settings@1.3.65...@proteinjs/db-settings@1.3.66) (2026-11-26)
+
+**Note:** Version bump only for package @proteinjs/db-settings
+
+
+
+
+
+## [1.3.65](https://github.com/brentbahry/db/compare/@proteinjs/db-settings@1.3.64...@proteinjs/db-settings@1.3.65) (2026-11-24)
+
+**Note:** Version bump only for package @proteinjs/db-settings
+
+
+
+
+
+## [1.3.64](https://github.com/brentbahry/db/compare/@proteinjs/db-settings@1.3.63...@proteinjs/db-settings@1.3.64) (2026-11-21)
+
+**Note:** Version bump only for package @proteinjs/db-settings
+
+
+
+
+
+## [1.3.63](https://github.com/brentbahry/db/compare/@proteinjs/db-settings@1.3.62...@proteinjs/db-settings@1.3.63) (2026-11-20)
+
+**Note:** Version bump only for package @proteinjs/db-settings
+
+
+
+
+
 ## [1.3.62](https://github.com/brentbahry/db/compare/@proteinjs/db-settings@1.3.61...@proteinjs/db-settings@1.3.62) (2026-11-06)
 
 **Note:** Version bump only for package @proteinjs/db-settings

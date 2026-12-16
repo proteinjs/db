@@ -4,6 +4,7 @@ import { Loadable, SourceRepository } from '@proteinjs/reflection';
 import {
   Column,
   Table,
+  UpdateRows,
   getColumnPropertyName,
   tableByName,
   addDefaultFieldValues,
@@ -139,6 +140,21 @@ export interface DbDriver {
   isDuplicateKeyError?(error: unknown): boolean;
 }
 
+/**
+ * What only code on the server sets on a read's preload. A referenced table is loaded only when `admits` answers
+ * `true` for it; a table it does not admit is left unloaded, for the caller to ask for itself. The table
+ * service's door sets it to its own answer for each table (`TableServiceAuth`). It is a function, so it never
+ * crosses the service: one set by a page does nothing. Absent, or anything but a function, every referenced
+ * table is loaded as before (the Db's own door for each still refuses the whole read where it refuses the
+ * caller).
+ */
+export type PreloadHold = { admits?: (tableName: string) => boolean };
+
+/** Read options as the Db takes them: a caller's `QueryOptions`, and the hold on its preload. */
+export type HeldQueryOptions<T> = Omit<QueryOptions<T>, 'preloadReferences'> & {
+  preloadReferences?: NonNullable<QueryOptions<T>['preloadReferences']> & PreloadHold;
+};
+
 export class Db<R extends Record = Record> implements DbService<R> {
   private dbDriver: DbDriver;
   private getTable: (tableName: string) => Table<any>;
@@ -234,8 +250,38 @@ export class Db<R extends Record = Record> implements DbService<R> {
     return await this.dbDriver.getTableManager().tableExists(table);
   }
 
-  async get<T extends R>(table: Table<T>, query: Query<T>, options?: QueryOptions<T>): Promise<T> {
+  async get<T extends R>(table: Table<T>, query: Query<T>, options?: HeldQueryOptions<T>): Promise<T> {
     return (await this.query(table, query, options))[0];
+  }
+
+  /**
+   * Whether this Db's caller can reach one row of a table by its id: as a reader, or, when that read
+   * answers nothing, as a writer of it. A table's columns may hide from a read a row they leave open
+   * to a write (a column's `addToQuery` is handed the operation it is asked for); a write that depends
+   * on such a row has it there to write.
+   *
+   * The second question is the read by id an update of the row makes before it writes
+   * (`updateArrayMembership`, `updatePreserving`): the columns' queries for a write, as this Db's
+   * caller. It is asked only when the first found nothing, and only of a caller the table's update
+   * door admits. The answer is a yes or a no: no row is handed back.
+   *
+   * A call for the server's own code: the table service admits the calls it names (`TableServiceAuth`)
+   * and a `Transaction` queues the operations it names (`TRANSACTION_OPERATIONS`), and this is neither.
+   */
+  async canReach<T extends R>(table: Table<T>, id: string): Promise<boolean> {
+    if (await this.get(table, { id } as ObjectQuery<T>)) {
+      return true;
+    }
+
+    if (!this.runAsSystem && !this.auth.canPerform(table, 'update')) {
+      return false;
+    }
+
+    const qb = new QueryBuilderFactory().getQueryBuilder(table);
+    await this.addColumnQueries(table, qb, 'write');
+    qb.select({ fields: ['id'] as any });
+    qb.condition({ field: 'id', operator: '=', value: id as T[keyof T] });
+    return (await this._query(table, qb)).length > 0;
   }
 
   /**
@@ -395,13 +441,17 @@ export class Db<R extends Record = Record> implements DbService<R> {
       }
     }
     await addUpdateFieldValues(table, recordCopy);
-    const qb = new QueryBuilderFactory().getQueryBuilder(table, query);
+    const qb = this.theCodesOwnBuilder(table, query) ?? (await this.builderFor(table, query, true));
     await this.addColumnQueries(table, qb, 'write');
     if (!query) {
       qb.condition({ field: 'id', operator: '=', value: recordCopy.id as T[keyof T] });
     }
 
+    // The one row these conditions name, when they name a row by id: read off what they were built from.
+    const rowId = this.singleRowIdTarget(recordCopy, query);
+
     recordCopy = await this.tableWatcherRunner.runBeforeUpdateTableWatchers(table, recordCopy, qb, this.newHookDb());
+    await this.runColumnBeforeUpdateHooks(table, recordCopy, { id: rowId, conditions: qb });
     let recordUpdateCount: number;
     if (await this.updateTouchesEncryptedColumns(table, recordCopy)) {
       recordUpdateCount = await this.updateEncrypted(table, recordCopy, qb, driverOptions);
@@ -418,11 +468,8 @@ export class Db<R extends Record = Record> implements DbService<R> {
         );
       recordUpdateCount = await this.dbDriver.runDml(generateUpdate, this.transactionForDriver(), driverOptions);
     }
-    if (!this.runAsSystem && recordUpdateCount === 0) {
-      const id = this.singleRowIdTarget(record, query);
-      if (id !== undefined) {
-        await this.runZeroRowFilteredWriteHooks(table, id, 'write');
-      }
+    if (!this.runAsSystem && recordUpdateCount === 0 && rowId !== undefined) {
+      await this.runZeroRowFilteredWriteHooks(table, rowId, 'write', recordCopy);
     }
     await this.tableWatcherRunner.runAfterUpdateTableWatchers(
       table,
@@ -541,7 +588,7 @@ export class Db<R extends Record = Record> implements DbService<R> {
       this.auth.canDelete(table);
     }
 
-    const qb = new QueryBuilderFactory().getQueryBuilder(table, query);
+    const qb = this.theCodesOwnBuilder(table, query) ?? (await this.builderFor(table, query, true));
     await this.addColumnQueries(table, qb, 'delete');
     const recordsToDelete = await this._query(table, qb);
     if (recordsToDelete.length == 0) {
@@ -562,6 +609,20 @@ export class Db<R extends Record = Record> implements DbService<R> {
     await this.runColumnBeforeDeletes(table, recordsToDelete);
     await this.tableWatcherRunner.runBeforeDeleteTableWatchers(table, recordsToDelete, qb, deleteQb, this.newHookDb());
     const recordDeleteCount = await this.dbDriver.runDml(generateDelete, this.transactionForDriver());
+    // The rows' own statement has run: what a watcher is told of as durably deleted
+    // (`TableWatcher.afterDeleteDurable`). Asked here, ahead of the cascades, because a throw from
+    // any step below leaves these rows deleted and the after-delete watchers unreached; and through
+    // `runAfterCommit`, so inside a transaction the telling waits for the commit and never follows
+    // a rollback. A table with no such watcher, and a delete its before-delete watchers left with
+    // no row, queue nothing. The step is handed its own copy of the list, made here: inside a
+    // transaction it runs after the after-delete watchers below, which are handed the delete's list,
+    // and a change one of them makes to that list must not change what the step is told.
+    if (recordsToDelete.length > 0 && this.tableWatcherRunner.hasAfterDeleteDurableTableWatchers(table)) {
+      const durablyDeletedRecords = [...recordsToDelete];
+      await this.runAfterCommit(() =>
+        this.tableWatcherRunner.runAfterDeleteDurableTableWatchers(table, durablyDeletedRecords, this.newHookDb())
+      );
+    }
     await this.runCascadeDeletions(table, recordsToDelete);
     await this.runColumnReverseCascadeDeletions(table, recordsToDelete);
     await this.deleteEncryptionTokenRows(table, recordsToDeleteIds as string[]);
@@ -756,8 +817,8 @@ export class Db<R extends Record = Record> implements DbService<R> {
    * `QueryCursorLoader` in the UI) instead of positional `paginate(start, end)` offsets,
    * which drift under concurrent writes (rows slide across window frames).
    */
-  async query<T extends R>(table: Table<T>, query: Query<T>, options?: QueryOptions<T>): Promise<T[]> {
-    const qb = new QueryBuilderFactory().getQueryBuilder(table, query);
+  async query<T extends R>(table: Table<T>, query: Query<T>, options?: HeldQueryOptions<T>): Promise<T[]> {
+    const qb = this.theCodesOwnBuilder(table, query) ?? (await this.builderFor(table, query));
 
     // Public query interface always runs column queries
     await this.addColumnQueries(table, qb);
@@ -765,7 +826,7 @@ export class Db<R extends Record = Record> implements DbService<R> {
     return this._query(table, qb, options);
   }
 
-  private async _query<T extends R>(table: Table<T>, qb: QueryBuilder, options?: QueryOptions<T>): Promise<T[]> {
+  private async _query<T extends R>(table: Table<T>, qb: QueryBuilder, options?: HeldQueryOptions<T>): Promise<T[]> {
     if (!this.runAsSystem) {
       this.auth.canQuery(table);
     }
@@ -787,13 +848,28 @@ export class Db<R extends Record = Record> implements DbService<R> {
    * driver Db). The batch queries ride THIS instance — driver, table resolution, ambient
    * transaction, and authority — so a preload behaves like part of the query that carried
    * it. References already loaded, or serveable from `ReferenceCache` (`Reference.get`
-   * consults it per read, deliberately never stamping `_object`), are left untouched.
+   * consults it per read, deliberately never stamping `_object`), are left untouched. So are the references
+   * into a table the options' `admits` does not admit (`PreloadHold`): asked once for each table that has a
+   * reference to load.
    */
-  private async preloadReferences(records: any[], queryOptions?: QueryOptions<any>) {
+  private async preloadReferences(records: any[], queryOptions?: HeldQueryOptions<any>) {
     const { preloadReferences } = queryOptions || {};
     if (!preloadReferences?.enabled) {
       return;
     }
+
+    // A table the asker's `admits` does not admit is left as it came: its references stay unloaded.
+    const admitted = new Map<string, boolean>();
+    const admits = (tableName: string): boolean => {
+      if (typeof preloadReferences.admits !== 'function') {
+        return true;
+      }
+
+      if (!admitted.has(tableName)) {
+        admitted.set(tableName, preloadReferences.admits(tableName) === true);
+      }
+      return admitted.get(tableName) === true;
+    };
 
     const pendingReferences: Reference<any>[] = [];
     const pendingReferenceArrays: ReferenceArray<any>[] = [];
@@ -809,12 +885,17 @@ export class Db<R extends Record = Record> implements DbService<R> {
 
         if (isInstanceOf(fieldValue, Reference)) {
           const reference = fieldValue as Reference<any>;
-          if (!reference._object && reference._id && !ReferenceCache.get().get(reference._table, reference._id)) {
+          if (
+            !reference._object &&
+            reference._id &&
+            !ReferenceCache.get().get(reference._table, reference._id) &&
+            admits(reference._table)
+          ) {
             pendingReferences.push(reference);
           }
         } else if (isInstanceOf(fieldValue, ReferenceArray)) {
           const referenceArray = fieldValue as ReferenceArray<any>;
-          if (!referenceArray._objects) {
+          if (!referenceArray._objects && (referenceArray._ids.length === 0 || admits(referenceArray._table))) {
             pendingReferenceArrays.push(referenceArray);
           }
         }
@@ -870,7 +951,7 @@ export class Db<R extends Record = Record> implements DbService<R> {
       this.auth.canQuery(table);
     }
 
-    const qb = new QueryBuilderFactory().getQueryBuilder(table, query);
+    const qb = this.theCodesOwnBuilder(table, query) ?? (await this.builderFor(table, query));
     qb.aggregate({ function: 'COUNT', resultProp: 'count' });
     await this.addColumnQueries(table, qb);
     const generateQuery = (config: DbDriverQueryStatementConfig) =>
@@ -896,10 +977,72 @@ export class Db<R extends Record = Record> implements DbService<R> {
       this.auth.canQuery(table);
     }
 
+    // Its caller is the running code and so is its builder: nothing is added to one that was read from a text.
+    if (!QueryBuilder.isTheCodesOwn(qb)) {
+      throw new Error(
+        `An aggregates read takes a builder the running code made: nothing was read on table: ${table.name}`
+      );
+    }
+
     await this.addColumnQueries(table, qb);
     const generateQuery = (config: DbDriverQueryStatementConfig) =>
       qb.toSql(this.statementConfigFactory.getStatementConfig(config));
     return await this.dbDriver.runQuery(generateQuery, this.transactionForDriver());
+  }
+
+  /**
+   * The builder of a query the running code made (its own builder, or a query written as an object),
+   * taken as it is and AT ONCE: nothing is waited for, so the table's first column query is asked in
+   * the turn the query was made in, as it always was. A column query that reads who is asking (a
+   * session's user, the caller's stack) reads it there. Undefined for a builder that was read from a
+   * text: {@link builderFor} builds this Db's own from it, and waits to do so.
+   */
+  private theCodesOwnBuilder<T extends R>(table: Table<T>, query?: Query<T>): QueryBuilder<T> | undefined {
+    return !isInstanceOf(query, QueryBuilder) || QueryBuilder.isTheCodesOwn(query)
+      ? new QueryBuilderFactory().getQueryBuilder(table, query)
+      : undefined;
+  }
+
+  /**
+   * The builder a call is run with. A caller's own builder, or a query written as an object, is taken
+   * as it is. A builder that was read from a text is a description of a query: the Db builds its own
+   * builder from it ({@link QueryBuilder.rebuiltFrom}) before anything is added to it or written from
+   * it, so the column queries this Db adds land in a builder this Db made. A query inside the
+   * description is a query of a table of its own: that table's door is asked and that table's column
+   * queries are added to it, as they are to a query of that table made alone.
+   *
+   * The description of an update or a delete (`forAWrite`) says which rows and nothing else
+   * ({@link QueryBuilder.saysOnlyWhichRows}): the rows a write reaches, the rows its watchers are told of
+   * and the rows a delete reads first are then the same rows of this table, under its column queries.
+   */
+  private async builderFor<T extends R>(
+    table: Table<T>,
+    query?: Query<T>,
+    forAWrite: boolean = false
+  ): Promise<QueryBuilder<T>> {
+    const theCodesOwn = this.theCodesOwnBuilder(table, query);
+    if (theCodesOwn) {
+      return theCodesOwn;
+    }
+
+    const queriesWithin: QueryBuilder<any>[] = [];
+    const rebuilt = QueryBuilder.rebuiltFrom(query as QueryBuilder<T>, (within) => queriesWithin.push(within));
+    if (forAWrite && !rebuilt.saysOnlyWhichRows()) {
+      throw new Error(
+        `An update's or a delete's query says which rows and nothing else: nothing was written on table: ${table.name}`
+      );
+    }
+
+    const qb = new QueryBuilderFactory().getQueryBuilder(table, rebuilt);
+    for (const within of queriesWithin) {
+      const tableWithin = this.getTable(within.tableName);
+      if (!this.runAsSystem) {
+        this.auth.canQuery(tableWithin);
+      }
+      await this.addColumnQueries(tableWithin, within);
+    }
+
+    return qb;
   }
 
   private async addColumnQueries<T extends R>(
@@ -949,6 +1092,16 @@ export class Db<R extends Record = Record> implements DbService<R> {
     }
   }
 
+  /** Update-side twin of {@link addColumnInsertHooks} — see `ColumnOptions.onBeforeUpdate`. */
+  private async runColumnBeforeUpdateHooks(table: Table<any>, record: any, rows: UpdateRows) {
+    for (const columnPropertyName in table.columns) {
+      const column = (table.columns as any)[columnPropertyName] as Column<any, any>;
+      if (column.options?.onBeforeUpdate) {
+        await column.options.onBeforeUpdate(table, record, this.runAsSystem, rows);
+      }
+    }
+  }
+
   /**
    * The single-row id a filtered write targets, or undefined when the write is not a single-row
    * id target. Only these qualify for the `onZeroRowFilteredWrite` hook, so a multi-row filtered
@@ -958,21 +1111,27 @@ export class Db<R extends Record = Record> implements DbService<R> {
    * an `ObjectQuery`.
    */
   private singleRowIdTarget<T extends R>(record?: Partial<T>, query?: Query<T>): string | undefined {
-    if (query === undefined) {
+    if (!query) {
       return typeof record?.id === 'string' ? record.id : undefined;
     }
     if (isInstanceOf(query, QueryBuilder)) {
       return undefined;
     }
     const objectQuery = query as ObjectQuery<T>;
-    return typeof objectQuery.id === 'string' ? objectQuery.id : undefined;
+    const isAConditionOfTheQuery = Object.prototype.propertyIsEnumerable.call(objectQuery, 'id');
+    return isAConditionOfTheQuery && typeof objectQuery.id === 'string' ? objectQuery.id : undefined;
   }
 
-  private async runZeroRowFilteredWriteHooks(table: Table<any>, id: string, operation: 'write' | 'delete') {
+  private async runZeroRowFilteredWriteHooks(
+    table: Table<any>,
+    id: string,
+    operation: 'write' | 'delete',
+    record?: any
+  ) {
     for (const columnPropertyName in table.columns) {
       const column = (table.columns as any)[columnPropertyName] as Column<any, any>;
       if (column.options?.onZeroRowFilteredWrite) {
-        await column.options.onZeroRowFilteredWrite(table, id, operation, this.runAsSystem);
+        await column.options.onZeroRowFilteredWrite(table, id, operation, this.runAsSystem, record);
       }
     }
   }
@@ -1187,7 +1346,7 @@ export class Db<R extends Record = Record> implements DbService<R> {
   }
 
   /**
-   * The Db a hook is handed — a column's `beforeDelete`, a table watcher's six hooks: an instance
+   * The Db a hook is handed — a column's `beforeDelete`, a table watcher's hooks: an instance
    * riding THIS instance's driver, tables and transaction context AND its system mode, so the hook
    * runs with the authority of the write that fired it. A hook that opened a Db of its own
    * (`getDb()`, a session-scoped Db) ran as whoever the session held: a system write's follow-on

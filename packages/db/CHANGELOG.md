@@ -3,6 +3,86 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [1.64.1](https://github.com/proteinjs/db/compare/@proteinjs/db@1.64.0...@proteinjs/db@1.64.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* **db:** a query the running code made is taken with no wait ([f4e2bd7](https://github.com/proteinjs/db/commit/f4e2bd7c189fb7a0b92f541959799d2f4a9ebfad))
+
+
+
+
+
+# [1.64.0](https://github.com/proteinjs/db/compare/@proteinjs/db@1.63.2...@proteinjs/db@1.64.0) (2026-12-12)
+
+
+### Bug Fixes
+
+* **db:** a preload through the service asks each referenced table's own door ([5640b6a](https://github.com/proteinjs/db/commit/5640b6af8767b9905f71aaa42ad28b96988a9259))
+* **db:** a write's wait asks each declared row's table for its own service door ([4075447](https://github.com/proteinjs/db/commit/40754477c0b16978e85805f73c96c4b42e7795f9))
+* **db:** the Db builds its own builder from a query it is sent ([f9e1980](https://github.com/proteinjs/db/commit/f9e198095e5861ade2c737e2371320cecb9c9550))
+
+
+### Features
+
+* **db:** a cascade made as the system keeps to the holder's owner ([c063360](https://github.com/proteinjs/db/commit/c063360b4955e931561cbac903f2e990b3c14a43))
+* **db:** a column can refuse an update before it is written ([31756f5](https://github.com/proteinjs/db/commit/31756f56acb788a480ed5074bd4d38e127c43c93))
+
+
+
+
+
+## [1.63.2](https://github.com/proteinjs/db/compare/@proteinjs/db@1.63.1...@proteinjs/db@1.63.2) (2026-11-26)
+
+
+### Bug Fixes
+
+* **db:** a write's wait counts a row its caller can reach as a writer ([e780f73](https://github.com/proteinjs/db/commit/e780f732651315a1bc49a0683a6d4c8af6d521f0))
+
+
+
+
+
+## [1.63.1](https://github.com/proteinjs/db/compare/@proteinjs/db@1.63.0...@proteinjs/db@1.63.1) (2026-11-24)
+
+
+### Bug Fixes
+
+* **db:** a transaction asks each table's own service door ([a9f28ff](https://github.com/proteinjs/db/commit/a9f28ff520f4fd6a830ce5bb62ccd914820d2440))
+* **db:** a transaction runs the operations a transaction queues and no other ([89f5ed8](https://github.com/proteinjs/db/commit/89f5ed821c3f165c733ee3c05231e2e6cd8bba41))
+
+
+
+
+
+# [1.63.0](https://github.com/proteinjs/db/compare/@proteinjs/db@1.62.0...@proteinjs/db@1.63.0) (2026-11-21)
+
+
+### Bug Fixes
+
+* **db:** the durable-delete step is handed its own copy of the rows ([cf17d3c](https://github.com/proteinjs/db/commit/cf17d3c8db3af4ec063fc456b7628f5ddce4d7a5))
+
+
+### Features
+
+* **db:** a table watcher is told when its rows are durably deleted ([66c3c3e](https://github.com/proteinjs/db/commit/66c3c3e1d6db6105ae141b08ac948e0beb6032f3))
+
+
+
+
+
+# [1.62.0](https://github.com/proteinjs/db/compare/@proteinjs/db@1.61.0...@proteinjs/db@1.62.0) (2026-11-20)
+
+
+### Features
+
+* **db:** a table may declare that its rows leave by age ([704f47b](https://github.com/proteinjs/db/commit/704f47b90c85415f39130ca2b46d63c296eb3455))
+
+
+
+
+
 # [1.61.0](https://github.com/proteinjs/db/compare/@proteinjs/db@1.60.0...@proteinjs/db@1.61.0) (2026-11-06)
 
 
