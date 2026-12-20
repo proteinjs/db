@@ -3,6 +3,14 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [0.5.66](https://github.com/proteinjs/db/compare/@proteinjs/db-transaction-context@0.5.65...@proteinjs/db-transaction-context@0.5.66) (2026-12-20)
+
+**Note:** Version bump only for package @proteinjs/db-transaction-context
+
+
+
+
+
 ## [0.5.65](https://github.com/proteinjs/db/compare/@proteinjs/db-transaction-context@0.5.64...@proteinjs/db-transaction-context@0.5.65) (2026-12-12)
 
 **Note:** Version bump only for package @proteinjs/db-transaction-context

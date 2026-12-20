@@ -3,6 +3,18 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [1.21.29](https://github.com/proteinjs/db/compare/@proteinjs/db-ui@1.21.28...@proteinjs/db-ui@1.21.29) (2026-12-20)
+
+
+### Bug Fixes
+
+* **db-ui:** the Tables page lists only the tables the viewer may query — it asks TableAuth for the query door on both apis the count's RPC runs before it counts any, so a table whose door the viewer does not clear (a declared `query: []`, the admin included) has no row instead of failing the page ([437c79d](https://github.com/proteinjs/db/commit/437c79d623063fdc8c765c487e2044a8531b8593))
+* **db, db-ui:** one TableAuth read answers what a page acting through the service may do (both doors), and both pages ask it; the Tables page's case now holds "before" the window ([fa2caa0](https://github.com/proteinjs/db/commit/fa2caa0e7b3774b14842d8d6456bd07464bba08b))
+
+
+
+
+
 ## [1.21.28](https://github.com/proteinjs/db/compare/@proteinjs/db-ui@1.21.27...@proteinjs/db-ui@1.21.28) (2026-12-12)
 
 **Note:** Version bump only for package @proteinjs/db-ui
