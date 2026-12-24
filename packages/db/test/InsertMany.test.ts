@@ -1,7 +1,7 @@
 import { SourceRepository } from '@proteinjs/reflection';
 import { Condition, QueryBuilder, Statement } from '@proteinjs/db-query';
 import { Db, DbDriver, DbDriverDmlStatementConfig } from '../src/Db';
-import { Table } from '../src/Table';
+import { Table, tableByName } from '../src/Table';
 import { Record, RecordSerializer, withRecordColumns } from '../src/Record';
 import { BooleanColumn, ObjectColumn, ReferenceArrayColumn, StringColumn } from '../src/Columns';
 import { ReferenceArray } from '../src/reference/ReferenceArray';
@@ -621,5 +621,76 @@ describe("Db.update: a column's own step before the write", () => {
       steps.filter((each) => each.phase === 'column.matched-nothing').map((each) => [each.rowId, each.payload])
     ).toEqual([['write:p1', {}]]);
     expect(driver.dml).toHaveLength(2);
+  });
+});
+
+/**
+ * What an update of a table that declares a property index sends (`ColumnOptions.propertyIndex`),
+ * by statements: one that names no column its index rows are made from is sent exactly as an
+ * update of any table is. What the database then holds is the first driver's emulator suite's.
+ */
+describe('an update of a table that declares a property index', () => {
+  interface Sheet extends Record {
+    form?: string | null;
+    title?: string | null;
+    facts?: { [property: string]: unknown } | null;
+  }
+
+  const sheetTable = new (class extends Table<Sheet> {
+    public name = 'update_indexed_sheet';
+    public columns = withRecordColumns<Sheet>({
+      form: new StringColumn('form'),
+      title: new StringColumn('title'),
+      facts: new ObjectColumn<Sheet['facts']>('facts', { propertyIndex: { kind: 'form' } }),
+    });
+    public indexes: Table<Sheet>['indexes'] = [{ columns: ['form'] }];
+  })() as Table<Sheet>;
+
+  /** Counts reads, and answers every write as having written one row. */
+  class CountingDriver extends RecordingDriver {
+    reads = 0;
+
+    async runQuery(): Promise<never[]> {
+      this.reads += 1;
+      return [];
+    }
+
+    async runDml(generateStatement: (config: DbDriverDmlStatementConfig) => Statement, transaction?: unknown) {
+      await super.runDml(generateStatement, transaction);
+      return 1;
+    }
+  }
+
+  const dbOn = (driver: DbDriver): Db<Sheet> =>
+    new Db<Sheet>(
+      driver,
+      (tableName) => (tableName === sheetTable.name ? sheetTable : tableByName(tableName)),
+      new TestTransactionContextFactory(),
+      true
+    );
+
+  test('naming no column the index rows are made from: one statement, no transaction and no read; naming the JSON column: one transaction around the statement and the read of the row’s index rows', async () => {
+    // The tables this start declares in source: the sheet table and nothing else.
+    const objects = jest
+      .spyOn(SourceRepository.get(), 'objects')
+      .mockImplementation(((type: string) => (type === '@proteinjs/db/Table' ? [sheetTable] : [])) as any);
+    try {
+      const unconcerned = new CountingDriver();
+      await dbOn(unconcerned).update(sheetTable, { id: 'sheet-1', title: 'renamed' });
+
+      expect(unconcerned.dml).toHaveLength(1);
+      expect(unconcerned.dml[0].transaction).toBeUndefined();
+      expect(unconcerned.transactions).toBe(0);
+      expect(unconcerned.reads).toBe(0);
+
+      const concerned = new CountingDriver();
+      await dbOn(concerned).update(sheetTable, { id: 'sheet-1', facts: { pages: 3 } });
+
+      expect(concerned.transactions).toBe(1);
+      expect(concerned.dml.map((statement) => statement.transaction)).toEqual([{ id: 'transaction-1' }]);
+      expect(concerned.reads).toBe(1);
+    } finally {
+      objects.mockRestore();
+    }
   });
 });
