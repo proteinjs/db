@@ -245,6 +245,12 @@ export class Db<R extends Record = Record> implements DbService<R> {
     const { MigrationRunner } = await import('./MigrationRunner');
     await new MigrationRunner().runPreSchemaSyncMigrations(this.dbDriver.getTableManager());
     await this.dbDriver.getTableManager().loadTables();
+    // A table that declares a property index (`ColumnOptions.propertyIndex`): whatever fill or
+    // removal a stopped server left unfinished is started again here, and not waited for. Where
+    // no table declares, this is one walk of the tables' column options in memory. Resolved
+    // lazily for the reason above: PropertyIndex imports Db.
+    const { PropertyIndex } = await import('./propertyIndex/PropertyIndex');
+    await PropertyIndex.resumeAll(this.newSystemDb());
     await getSourceRecordSync().load();
   }
 
