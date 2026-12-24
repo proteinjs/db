@@ -3,6 +3,8 @@ import { SourceRepository } from '@proteinjs/reflection';
 import {
   DateTimeColumn,
   Db,
+  IndexedProperty,
+  PropertyIndex,
   PropertyIndexRow,
   PropertyIndexSchema,
   PropertyIndexType,
@@ -26,8 +28,9 @@ import { SpannerEmulatorProvisioner } from './util/SpannerEmulatorProvisioner';
 
 /**
  * A table whose JSON column declares `ColumnOptions.propertyIndex`, on real Spanner: what the
- * library keeps in its index table at every insert, update and delete of a row, judged by the rows
- * a reader of that table would find.
+ * library keeps in its index table at every insert, update and delete of a row, and what
+ * `PropertyIndex.add` and `remove` leave there, judged by the rows a reader of that table would
+ * find.
  *
  * The entries table is a table of a stand-in kind (one column that says whose a row is, with its
  * read rule), and its index's two tables are made through that kind's own function.
@@ -137,7 +140,29 @@ type PropertyIndexScene = {
   keepRows: boolean;
   /** A write of an index row is refused: the keeper's own step fails. */
   refuseIndexRows: boolean;
+  /** What the watcher on the properties table was told after an update: the row's id and the state written. */
+  told: [id: string | undefined, state: string | undefined][];
 };
+
+/** Hears every update of the properties table, the way a server that wants to know a fill's end declares itself. */
+class ToldOfPropertiesWatcher implements TableWatcher<IndexedProperty> {
+  constructor(
+    private propertiesTable: Table<IndexedProperty>,
+    private watched: PropertyIndexScene
+  ) {}
+
+  name(): string {
+    return 'ToldOfPropertiesWatcher';
+  }
+
+  table(): Table<IndexedProperty> {
+    return this.propertiesTable;
+  }
+
+  async afterUpdate<T extends IndexedProperty>(_recordUpdateCount: number, record: Partial<T>): Promise<void> {
+    this.watched.told.push([record.id, record.state]);
+  }
+}
 
 /**
  * Takes the entries the scene names out of a delete, the way a before-delete hook does it: out of
@@ -227,7 +252,16 @@ const index = shape.indexTable as Table<any>;
 const properties = shape.propertiesTable as Table<any>;
 const folderCopy = shape.included.find((included) => included.base === 'folder')!.copy;
 
-const scene: PropertyIndexScene = { keepRows: false, refuseIndexRows: false };
+const scene: PropertyIndexScene = { keepRows: false, refuseIndexRows: false, told: [] };
+
+/** House-style access to a property index's own steps: a typed cast on the instance, never a public method. */
+type PropertyIndexInternals = {
+  windowRows: number;
+  start(work: () => Promise<void>, failure: string, property: IndexedProperty): void;
+  fillWindow(propertyId: string, after: string | undefined): Promise<string[] | undefined>;
+  fillBatch(propertyId: string, rowIds: string[]): Promise<boolean>;
+  removeBatch(propertyId: string): Promise<boolean | undefined>;
+};
 
 type SourceRepositoryInternals = { objectCache: { [qualifiedName: string]: unknown[] } };
 const objectCache = () => (SourceRepository.get() as unknown as SourceRepositoryInternals).objectCache;
@@ -238,6 +272,7 @@ objectCache()['@proteinjs/db/TableWatcher'] = [
   ...watchersBefore,
   new KeepingEntryWatcher(entries, scene),
   new RefusingIndexRowsWatcher(shape.indexTable, scene),
+  new ToldOfPropertiesWatcher(shape.propertiesTable, scene),
 ];
 
 const transactionContext = new TransactionContext();
@@ -312,6 +347,7 @@ describe('a table whose JSON column declares a property index', () => {
   beforeEach(async () => {
     scene.keepRows = false;
     scene.refuseIndexRows = false;
+    scene.told.length = 0;
     actAs(ada);
     for (const table of suiteTables) {
       await spannerDriver.runDml(() => ({ sql: `DELETE FROM \`${table.name}\` WHERE TRUE` }));
@@ -465,5 +501,166 @@ describe('a table whose JSON column declares a property index', () => {
     expect(
       (await systemDb.query(index, { rowId: row.id })).map((indexRow: any) => [indexRow.kind, indexRow[folderCopy]])
     ).toEqual([[receipt, 'out']]);
+  });
+
+  describe('add, remove and the fill', () => {
+    /** A property index whose fills and removals wait in `held` until a case runs them, so a case can step between their batches. */
+    const heldIndex = () => {
+      const propertyIndex = new PropertyIndex(entries, 'fields', systemDb);
+      const internals = propertyIndex as unknown as PropertyIndexInternals;
+      const held: (() => Promise<void>)[] = [];
+      internals.start = (work) => {
+        held.push(work);
+      };
+      return { propertyIndex, internals, held };
+    };
+
+    /** Entries of Ada's letters, one for each number of pages, as they stand before a property is added. */
+    const lettersOf = async (pages: number[]): Promise<Entry[]> => {
+      const rows: Entry[] = [];
+      for (const count of pages) {
+        rows.push(await db.insert(entries, { form: letter, fields: { pages: count } }));
+      }
+
+      return rows;
+    };
+
+    /** Every entry holds exactly one index row, with the number of pages its row holds now. */
+    const expectEachRowItsIndexRow = async () => {
+      const rows: Entry[] = await systemDb.query(entries, {});
+      for (const row of rows) {
+        expect(await heldBy(row.id)).toEqual([['pages', row.fields!.pages]]);
+      }
+      expect(await systemDb.query(index, {})).toHaveLength(rows.length);
+    };
+
+    const states = async () =>
+      (await systemDb.query(properties, {}))
+        .map((property: any) => [property.owner, property.kind, property.property, property.state])
+        .sort();
+
+    test('add as a person indexes the property for that person; with nobody acting and no owner named it is refused in the words of the kind', async () => {
+      const propertyIndex = new PropertyIndex(entries, 'fields', systemDb);
+      actAs(ben);
+      await propertyIndex.add({ kind: letter, property: 'pages', type: 'number' });
+      await propertyIndex.settled();
+      expect(await states()).toEqual([[ben, letter, 'pages', 'standing']]);
+
+      actAs(undefined);
+      await expect(propertyIndex.add({ kind: letter, property: 'due', type: 'time' })).rejects.toThrow(
+        'Nobody is acting for an owned write'
+      );
+      await propertyIndex.add({ kind: letter, property: 'due', type: 'time', owner: { owner: ada } });
+      await propertyIndex.settled();
+      expect(await states()).toEqual([
+        [ada, letter, 'due', 'standing'],
+        [ben, letter, 'pages', 'standing'],
+      ]);
+    });
+
+    test('the same property added again is nothing new; with another type it is refused by name; removed, it leaves no index row and no row of its own', async () => {
+      const propertyIndex = new PropertyIndex(entries, 'fields', systemDb);
+      const [row] = await lettersOf([3]);
+      await propertyIndex.add({ kind: letter, property: 'pages', type: 'number' });
+      await propertyIndex.add({ kind: letter, property: 'pages', type: 'number' });
+      await propertyIndex.settled();
+      expect(await states()).toEqual([[ada, letter, 'pages', 'standing']]);
+      expect(await heldBy(row.id)).toEqual([['pages', 3]]);
+
+      await expect(propertyIndex.add({ kind: letter, property: 'pages', type: 'text' })).rejects.toThrow(
+        "is indexed as 'number' and cannot be added as 'text'"
+      );
+      await expect(
+        propertyIndex.add({ kind: letter, property: 'pages', type: 'money' as PropertyIndexType })
+      ).rejects.toThrow('a property is a text, a number or a time');
+
+      await propertyIndex.remove({ kind: letter, property: 'pages' });
+      await propertyIndex.settled();
+      expect(await systemDb.query(index, {})).toEqual([]);
+      expect(await systemDb.query(properties, {})).toEqual([]);
+    });
+
+    test('a fill over rows that stand, with saves made between its batches, leaves each row exactly its index row and its last value; a row deleted after its window was read gets none', async () => {
+      const rows = await lettersOf([1, 2, 3, 4, 5]);
+      const { propertyIndex, internals, held } = heldIndex();
+      internals.windowRows = 2;
+      await propertyIndex.add({ kind: letter, property: 'pages', type: 'number' });
+      const [property] = await systemDb.query(properties, {});
+      expect(held).toHaveLength(1);
+      expect(await systemDb.query(index, {})).toEqual([]);
+
+      // The fill's first window and its batch.
+      const first = (await internals.fillWindow(property.id, undefined))!;
+      expect(first).toHaveLength(2);
+      expect(await internals.fillBatch(property.id, first)).toBe(true);
+
+      // Saves made while the fill is under way: of a row it has reached, of one it has not, and a new row.
+      const notReached = rows.map((row) => row.id).filter((id) => !first.includes(id));
+      await db.update(entries, { id: first[0], fields: { pages: 10 } });
+      await db.update(entries, { id: notReached[0], fields: { pages: 20 } });
+      expect(await heldBy(first[0])).toEqual([['pages', 10]]);
+      expect(await heldBy(notReached[0])).toEqual([]);
+      const added = await db.insert(entries, { form: letter, fields: { pages: 30 } });
+      expect(await heldBy(added.id)).toEqual([['pages', 30]]);
+
+      // A row deleted after the next window was read and before its batch runs.
+      const second = (await internals.fillWindow(property.id, first[first.length - 1]))!;
+      expect(second.length).toBeGreaterThan(0);
+      await db.delete(entries, { id: second[0] });
+      expect(await internals.fillBatch(property.id, second)).toBe(true);
+      expect(await systemDb.query(index, { rowId: second[0] })).toEqual([]);
+
+      // The fill itself, whole, as it would have run.
+      await held[0]();
+      expect(await states()).toEqual([[ada, letter, 'pages', 'standing']]);
+      await expectEachRowItsIndexRow();
+    });
+
+    test('an add during a removal leaves each row exactly its index row: the removal it overtook stops at its next batch', async () => {
+      await lettersOf([1, 2, 3]);
+      const { propertyIndex, internals, held } = heldIndex();
+      internals.windowRows = 1;
+      await propertyIndex.add({ kind: letter, property: 'pages', type: 'number' });
+      await held.shift()!();
+      const [property] = await systemDb.query(properties, {});
+      await expectEachRowItsIndexRow();
+
+      // The removal waits in `held`; its first batch, as it would have run, removes one index row.
+      await propertyIndex.remove({ kind: letter, property: 'pages' });
+      expect(await internals.removeBatch(property.id)).toBe(true);
+      expect(await systemDb.query(index, {})).toHaveLength(2);
+
+      // The add overtakes it, and its fill runs whole.
+      await propertyIndex.add({ kind: letter, property: 'pages', type: 'number' });
+      await held.pop()!();
+
+      // The removal's next batch reads the property's row and stops; so does the removal itself.
+      expect(await internals.removeBatch(property.id)).toBeUndefined();
+      await held.shift()!();
+      expect(await states()).toEqual([[ada, letter, 'pages', 'standing']]);
+      await expectEachRowItsIndexRow();
+    });
+
+    test('a fill stopped and started again by resume leaves each row exactly its index row and the property standing; a watcher on the properties table is told once, at the end of the fill', async () => {
+      await lettersOf([1, 2, 3, 4, 5]);
+      const stopped = heldIndex();
+      stopped.internals.windowRows = 2;
+      await stopped.propertyIndex.add({ kind: letter, property: 'pages', type: 'number' });
+      const [property] = await systemDb.query(properties, {});
+      const first = (await stopped.internals.fillWindow(property.id, undefined))!;
+      await stopped.internals.fillBatch(property.id, first);
+      // The server stops here: the rest of this fill never runs.
+      expect(await systemDb.query(index, {})).toHaveLength(2);
+      scene.told.length = 0;
+
+      // A server starts: what `Db.init` runs for each declaring column.
+      const started = new PropertyIndex(entries, 'fields', systemDb);
+      await started.resume();
+      await started.settled();
+
+      expect(await states()).toEqual([[ada, letter, 'pages', 'standing']]);
+      await expectEachRowItsIndexRow();
+      expect(scene.told).toEqual([[property.id, 'standing']]);
+    });
   });
 });

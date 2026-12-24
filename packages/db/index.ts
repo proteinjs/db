@@ -63,6 +63,7 @@ export * from './src/propertyIndex/PropertyIndexDeclaration';
 export * from './src/propertyIndex/PropertyIndexSchema';
 export * from './src/propertyIndex/PropertyIndexValues';
 export * from './src/propertyIndex/PropertyIndexMaintenance';
+export * from './src/propertyIndex/PropertyIndex';
 
 export * from './src/tables/tables';
 export * from './src/tables/MigrationTable';
