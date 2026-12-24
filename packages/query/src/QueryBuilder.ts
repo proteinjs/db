@@ -134,6 +134,15 @@ export interface PropertySort<T> {
   desc?: boolean;
   /** Order by these values of the property, in this order, the rows of every other value after them. */
   byValues?: PropertyValue[];
+  /**
+   * The place this order goes on from, for a window after the first: what the last row of the
+   * window before it held, in this order: the property's value as the row's JSON holds it, then
+   * the value of each column the property index includes, in the order the declaration names
+   * them, then the row's id. The window answers the rows past that place, the rows with no value
+   * for the property among them. The cursor-window pager writes it; a read's own first window
+   * names none.
+   */
+  after?: unknown[];
 }
 
 /**
