@@ -202,4 +202,26 @@ describe('QueryBuilder - Logical Operator Support', () => {
       param6: 'number',
     });
   });
+
+  test('a condition taken out of the root leaves the statement, and the next group takes up the condition that stands before it', () => {
+    const qb = new QueryBuilder<Employee>(tableName);
+    qb.condition({ field: 'department', operator: '=', value: 'Engineering' });
+    qb.condition({ field: 'age', operator: '>', value: 30 });
+    qb.condition({ field: 'salary', operator: '>', value: 50000 });
+    const [department, , salary] = qb.graph.successors(qb.rootId) as string[];
+
+    qb.removeRootCondition(salary);
+    // A group that is handed the builder takes up its last open place: the condition on age, not the one that left.
+    qb.or([{ field: 'name', operator: '=', value: 'Ada' }, qb]);
+
+    expect(qb.toSql({ dbName }).sql).toBe(
+      "SELECT * FROM `test`.`Employee` WHERE `department` = 'Engineering' AND (`name` = 'Ada' OR `age` > 30);"
+    );
+    // What is no condition under the root is not taken out: a condition inside a group, and a group.
+    const [, group] = qb.graph.successors(qb.rootId) as string[];
+    const [inTheGroup] = qb.graph.successors(group) as string[];
+    expect(() => qb.removeRootCondition(inTheGroup)).toThrow(/no condition under this builder's root/);
+    expect(() => qb.removeRootCondition(group)).toThrow(/no condition under this builder's root/);
+    expect(qb.graph.hasNode(department)).toBe(true);
+  });
 });
