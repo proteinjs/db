@@ -42,7 +42,12 @@ interface Index {
   name?: string;
   columns: string | string[];
   unique?: boolean;
+  /** The columns of `columns`, by their stored names, that the index stores largest first (`Table.indexes`). */
+  desc?: string[];
 }
+
+/** A standing index as a schema reader reads it: its columns in their order, and which of them it stores largest first. */
+export type LiveIndex = { columns: string[]; desc: string[] };
 
 interface ForeignKey {
   table: string; // table that is referenced

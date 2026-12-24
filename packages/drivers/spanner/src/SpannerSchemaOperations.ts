@@ -211,9 +211,15 @@ export class SpannerSchemaOperations implements SchemaOperations {
   }
 
   private createTableStatements(table: Table<any>): string[] {
-    const indexes: { name?: string; columns: string[]; unique?: boolean }[] = [];
-    for (const { name, columns, unique } of table.indexes) {
-      indexes.push({ name, columns: columns.map((x) => table.columns[x as string]!.name), unique });
+    const indexes: { name?: string; columns: string[]; unique?: boolean; desc?: string[] }[] = [];
+    for (const { name, columns, unique, desc } of table.indexes) {
+      indexes.push({
+        name,
+        columns: columns.map((x) => table.columns[x as string]!.name),
+        unique,
+        // The columns the index stores largest first, by their stored names (`Table.indexes`).
+        ...(desc && desc.length > 0 ? { desc: desc.map((x) => table.columns[x as string]!.name) } : {}),
+      });
     }
 
     const serializedColumns: { name: string; type: string; nullable?: boolean }[] = [];

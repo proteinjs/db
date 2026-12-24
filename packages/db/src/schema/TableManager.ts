@@ -2,7 +2,7 @@ import { Logger } from '@proteinjs/logger';
 import { isInstanceOf } from '@proteinjs/util';
 import { QueryBuilder, StatementUtil } from '@proteinjs/db-query';
 import { Column, Table, getColumnPropertyName, getTables } from '../Table';
-import { LiveDeleteRowsOlderThan, SchemaOperations, TableChanges } from './SchemaOperations';
+import { LiveDeleteRowsOlderThan, LiveIndex, SchemaOperations, TableChanges } from './SchemaOperations';
 import { SchemaMetadata } from './SchemaMetadata';
 import { DbDriver } from '../Db';
 import { DateColumn, DateTimeColumn, DynamicReferenceColumn, DynamicReferenceTableNameColumn } from '../Columns';
@@ -86,6 +86,7 @@ export class TableManager {
     for (const table of tables) {
       this.validateDynamicReferenceColumns(table);
       this.validateRetiredIndexes(table);
+      this.validateIndexOrders(table);
       this.validateDeleteRowsOlderThan(table);
       if (await this.tableExists(table)) {
         existingTables.push(table);
@@ -119,6 +120,7 @@ export class TableManager {
   private async loadSingleTable(table: Table<any>): Promise<void> {
     this.validateDynamicReferenceColumns(table);
     this.validateRetiredIndexes(table);
+    this.validateIndexOrders(table);
     this.validateDeleteRowsOlderThan(table);
 
     if (await this.tableExists(table)) {
@@ -404,6 +406,39 @@ export class TableManager {
       `(${table.name}) An index cannot be both declared and retired: ${contradictions.join(', ')}. Remove it from ` +
         `\`indexes\` to retire it, or from \`retiredIndexes\` to keep it`
     );
+  }
+
+  /**
+   * An index that says which of its columns it stores largest first (`Table.indexes`, `desc`) is
+   * refused by name before any schema is read where the sync could not keep it true: a column
+   * named that is none of the index's own, and a driver whose metadata reader does not read the
+   * order a standing index stores its columns in (it has no {@link SchemaMetadata.getLiveIndexes}),
+   * where the declared index would look changed, and be made again, at every start. An index
+   * that names none asks nothing more of any driver.
+   */
+  private validateIndexOrders(table: Table<any>): void {
+    for (const index of table.indexes) {
+      const largestFirst = (index.desc ?? []) as string[];
+      if (largestFirst.length === 0) {
+        continue;
+      }
+
+      const columns = index.columns.map((propertyName) => table.columns[propertyName as string]!.name);
+      const indexName = StatementUtil.getIndexName(table.name, { name: index.name, columns, unique: index.unique });
+      const refuse = (reason: string): never => {
+        throw new Error(`(${table.name}) The index ${indexName} cannot declare \`desc\`: ${reason}`);
+      };
+      const notItsOwn = largestFirst.filter((propertyName) => !(index.columns as string[]).includes(propertyName));
+      if (notItsOwn.length > 0) {
+        return refuse(`${notItsOwn.join(', ')} is no column of the index`);
+      }
+
+      if (!this.schemaMetadata.getLiveIndexes) {
+        return refuse(
+          `this driver does not read the order a standing index stores its columns in, so the index would be made again at every start`
+        );
+      }
+    }
   }
 
   /** Every index name the table's declaration makes, spelled as the drivers spell it. */
@@ -733,7 +768,7 @@ export class TableManager {
   }
 
   private async getIndexOperations(table: Table<any>) {
-    const existingIndexes = await this.schemaMetadata.getIndexes(table);
+    const liveIndexes = await this.liveIndexes(table);
     const indexesToDrop: {
       name?: string;
       columns: string | string[];
@@ -743,20 +778,31 @@ export class TableManager {
       name?: string;
       columns: string | string[];
       unique?: boolean;
+      desc?: string[];
     }[] = [];
+    // An index is told from another by its columns in their order and by which of them it stores
+    // largest first. Where none is, the text is the columns' list alone, as it always was.
+    const serialized = (columns: string[], largestFirst: string[]): string =>
+      JSON.stringify(columns.map((column) => (largestFirst.includes(column) ? `${column} DESC` : column)));
     const currentIndexMap: { [serializedColumns: string]: boolean } = {};
     const existingIndexMap: { [serializedColumns: string]: boolean } = {};
-    for (const keyName in existingIndexes) {
-      existingIndexMap[JSON.stringify(existingIndexes[keyName])] = true;
+    for (const keyName in liveIndexes) {
+      existingIndexMap[serialized(liveIndexes[keyName].columns, liveIndexes[keyName].desc)] = true;
     }
 
     if (table.indexes) {
       for (const index of table.indexes) {
         const columns = index.columns.map((x) => table.columns[x as string]!.name);
-        const serializedColumns = JSON.stringify(columns);
+        const largestFirst = (index.desc ?? []).map((x) => table.columns[x as string]!.name);
+        const serializedColumns = serialized(columns, largestFirst);
         currentIndexMap[serializedColumns] = true;
         if (!existingIndexMap[serializedColumns]) {
-          indexesToCreate.push({ name: index.name, columns, unique: index.unique });
+          indexesToCreate.push({
+            name: index.name,
+            columns,
+            unique: index.unique,
+            ...(largestFirst.length > 0 ? { desc: largestFirst } : {}),
+          });
         }
       }
     }
@@ -764,14 +810,14 @@ export class TableManager {
     // An index the table declares RETIRED is dropped by its name wherever it stands — unique or
     // not, whatever its suffix; the suffix rules below keep only what the table never claimed.
     const retiredIndexNames = new Set(table.retiredIndexes);
-    for (const keyName in existingIndexes) {
-      const existingIndex = existingIndexes[keyName];
+    for (const keyName in liveIndexes) {
+      const existingIndex = liveIndexes[keyName].columns;
       if (retiredIndexNames.has(keyName)) {
         indexesToDrop.push({ name: keyName, columns: existingIndex });
         continue;
       }
 
-      const serializedColumns = JSON.stringify(existingIndex);
+      const serializedColumns = serialized(existingIndex, liveIndexes[keyName].desc);
       if (
         !currentIndexMap[serializedColumns] &&
         keyName != 'PRIMARY' &&
@@ -785,6 +831,26 @@ export class TableManager {
     }
 
     return { indexesToCreate, indexesToDrop };
+  }
+
+  /**
+   * The table's standing indexes: through the reader that also reads the order each stores its
+   * columns in, where the driver's metadata has one ({@link SchemaMetadata.getLiveIndexes}), else
+   * through {@link SchemaMetadata.getIndexes}, every column then read as stored smallest first.
+   * One read of the schema either way.
+   */
+  private async liveIndexes(table: Table<any>): Promise<{ [keyName: string]: LiveIndex }> {
+    if (this.schemaMetadata.getLiveIndexes) {
+      return await this.schemaMetadata.getLiveIndexes(table);
+    }
+
+    const columnsByName = await this.schemaMetadata.getIndexes(table);
+    const live: { [keyName: string]: LiveIndex } = {};
+    for (const keyName in columnsByName) {
+      live[keyName] = { columns: columnsByName[keyName], desc: [] };
+    }
+
+    return live;
   }
 
   /**
