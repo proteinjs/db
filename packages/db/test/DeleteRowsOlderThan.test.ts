@@ -46,6 +46,7 @@ type ManagerInternals = {
   alterTableIfChanged(table: Table<any>): Promise<void>;
   loadSingleTable(table: Table<any>): Promise<void>;
   loadTables(): Promise<void>;
+  keepingPropertyIndexes(): ManagerInternals;
 };
 
 /** Every column as declared, so the only difference the reconcile can find is the age-out. */
@@ -241,5 +242,37 @@ describe('a declared age-out at the reconcile', () => {
 
     expect(created).toEqual([]);
     expect(altered).toEqual([]);
+  });
+
+  test('a table that declares a property index is refused at load, and at a server’s whole start, before anything is written, where the driver’s package never said its transactions keep a row and its index rows in order; where it said so, the table loads', async () => {
+    // A table of its own name: the tables made for its declaration are registered by that name for the whole run.
+    const declaring = () =>
+      tableWhere(undefined, {
+        name: `${TABLE_NAME}_indexed`,
+        columns: withRecordColumns<any>({
+          seenAt: new DateTimeColumn('seen_at'),
+          facts: new ObjectColumn('facts', { propertyIndex: {} }),
+        }),
+      });
+    const refusal = `(${TABLE_NAME}_indexed) propertyIndex cannot be declared on 'facts': this driver does not support a property index`;
+
+    await expect(managerWhere(null).loadSingleTable(declaring())).rejects.toThrow(refusal);
+    expect(schemaReads).toBe(0);
+
+    const objects = jest
+      .spyOn(SourceRepository.get(), 'objects')
+      .mockImplementation(((type: string) =>
+        type === '@proteinjs/db/Table' ? [tableWhere(undefined), declaring()] : []) as any);
+    try {
+      await expect(managerWhere(null).loadTables()).rejects.toThrow(refusal);
+    } finally {
+      objects.mockRestore();
+    }
+
+    expect(created).toEqual([]);
+    expect(altered).toEqual([]);
+
+    await managerWhere(null).keepingPropertyIndexes().loadSingleTable(declaring());
+    expect(schemaReads).toBeGreaterThan(0);
   });
 });

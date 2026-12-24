@@ -264,7 +264,10 @@ export class SpannerDriver implements DbDriver {
     const columnTypeFactory = new SpannerColumnTypeFactory();
     const schemaOperations = new SpannerSchemaOperations(this);
     const schemaMetadata = new SpannerSchemaMetadata(this, false);
-    return new TableManager(this, columnTypeFactory, schemaOperations, schemaMetadata);
+    // Said of this driver's transactions, which a property index rests on: they are serializable,
+    // and one the database aborts is run again from the start of its body, as the caller's retry
+    // policy says (runRetriedTransaction).
+    return new TableManager(this, columnTypeFactory, schemaOperations, schemaMetadata).keepingPropertyIndexes();
   }
 
   /**
