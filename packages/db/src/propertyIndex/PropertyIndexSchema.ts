@@ -84,9 +84,10 @@ export type PropertyIndexShape = {
    */
   readIndexes: { down: string; up?: string };
   /**
-   * The name of the index table's index by the row's id: the keeper reads a row's index rows
-   * through it, and a query inside a read by a property (a test of a second property, by the row)
-   * names it.
+   * The name of the index table's index by the row's id and then the property. A query inside a
+   * read by a property (a test of a second property, by the row) names it and finds the row's one
+   * index row of that property; the keeper reads all of a row's index rows by its first column
+   * alone. It holds no value, so a save that changes a value never writes it again.
    */
   rowIndex: string;
 };
@@ -362,7 +363,7 @@ export class PropertyIndexSchema {
       : { down: `${indexTableName}_down`, up: `${indexTableName}_up` };
     const rowIndex = `${indexTableName}_row`;
     const indexTableIndexes: any[] = [
-      { columns: ['rowId'], name: rowIndex },
+      { columns: ['rowId', 'property'], name: rowIndex },
       {
         columns: readKey,
         name: readIndexes.down,

@@ -224,4 +224,52 @@ describe('QueryBuilder - Logical Operator Support', () => {
     expect(() => qb.removeRootCondition(group)).toThrow(/no condition under this builder's root/);
     expect(qb.graph.hasNode(department)).toBe(true);
   });
+
+  test('a question in two steps is written as one CASE among the conditions, its values bound in the order written; a group that is handed the builder takes it up as it takes up a condition; one of whose steps asks nothing is not written', () => {
+    const qb = new QueryBuilder<Employee>(tableName)
+      .condition({ field: 'department', operator: '=', value: 'Engineering' })
+      .caseWhen({
+        when: { field: 'age', operator: '=', value: 30 },
+        then: {
+          operator: 'OR',
+          children: [
+            { field: 'salary', operator: '>', value: 50000 },
+            { field: 'name', operator: '=', value: 'Ada' },
+          ],
+        },
+        otherwise: true,
+      });
+
+    expect(qb.toSql({ dbName }).sql).toBe(
+      "SELECT * FROM `test`.`Employee` WHERE `department` = 'Engineering' AND CASE WHEN `age` = 30 THEN (`salary` > 50000 OR `name` = 'Ada') ELSE TRUE END;"
+    );
+    const bound = qb.toSql({ dbName, useParams: true });
+    expect(bound.sql).toBe(
+      'SELECT * FROM `test`.`Employee` WHERE `department` = ? AND CASE WHEN `age` = ? THEN (`salary` > ? OR `name` = ?) ELSE TRUE END;'
+    );
+    expect(bound.params).toEqual(['Engineering', 30, 50000, 'Ada']);
+    // It says which rows and nothing else: a write can be run from such a query.
+    expect(qb.saysOnlyWhichRows()).toBe(true);
+
+    // A row that its first step does not hold for is left out here, and the whole stands inside a group.
+    const grouped = new QueryBuilder<Employee>(tableName);
+    grouped.or([
+      grouped.condition({ field: 'department', operator: '=', value: 'Product' }),
+      grouped.caseWhen({
+        when: { field: 'age', operator: '>', value: 30 },
+        then: { field: 'salary', operator: '>', value: 50000 },
+        otherwise: false,
+      }),
+    ]);
+    expect(grouped.toSql({ dbName }).sql).toBe(
+      "SELECT * FROM `test`.`Employee` WHERE (`department` = 'Product' OR CASE WHEN `age` > 30 THEN `salary` > 50000 ELSE FALSE END);"
+    );
+
+    const asksNothing = new QueryBuilder<Employee>(tableName).caseWhen({
+      when: { field: 'age', operator: '=', value: 30 },
+      then: { operator: 'OR', children: [] },
+      otherwise: true,
+    });
+    expect(() => asksNothing.toSql({ dbName })).toThrow(/a question in two steps of which one asks nothing/);
+  });
 });

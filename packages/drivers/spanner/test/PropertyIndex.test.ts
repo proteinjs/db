@@ -1061,45 +1061,71 @@ describe('a table whose JSON column declares a property index', () => {
       expect(pagesOf(inOrder)).toEqual([4, 3, 2]);
     });
 
-    test('the pager by a property: windows of two neither skip nor repeat a row among rows of one value, go on into the rows with no value, and end; by an included column behind a value of the property, the same', async () => {
+    test('the pager by a property: windows of two neither skip nor repeat a row among rows of one value, go on into the rows with no value, and end, the largest first and the smallest first, also from a row of 0, which is what a row with no value holds in that column; by an included column behind a value of the property, the same', async () => {
       await standing(letter, 'pages', 'number');
       const filedOn = (day: number) => moment.utc(`2026-12-${day}T00:00:00Z`);
       // Three letters of three pages, filed on three days: among them the index's own order is the day filed, the latest first.
+      // Two of 0 pages, filed before the two of no pages: by the day alone, those two would not stand past them.
       for (const [pages, day] of [
         [3, 10],
         [3, 12],
         [3, 11],
         [2, 15],
         [null, 17],
+        [0, 13],
         [null, 19],
         [1, 21],
+        [0, 14],
       ] as [number | null, number][]) {
         await db.insert(entries, { form: letter, filedAt: filedOn(day), fields: pages === null ? {} : { pages } });
       }
+      const told = (rows: Entry[]) => rows.map((row) => [row.fields?.pages ?? null, moment(row.filedAt).utc().date()]);
+      /** Every window of two of the pager in an order, to its end: the rows' ids as they came. */
+      const pagedBy = async (sort: { field: 'fields'; property: string; desc?: boolean }[]): Promise<string[]> => {
+        const pager = new CursorWindowPager<Entry>(entries, letters, sort, { db });
+        const paged: string[] = [];
+        let anchor: CursorAnchor | null = null;
+        for (let windows = 0; windows < 10; windows++) {
+          const window: { rows: Entry[]; nextAnchor: CursorAnchor | null } = await pager.loadWindow(anchor, 2);
+          paged.push(...window.rows.map((row) => row.id));
+          anchor = window.nextAnchor;
+          if (anchor === null) {
+            break;
+          }
+        }
+        return paged;
+      };
+
       const byPages = [{ field: 'fields' as const, property: 'pages', desc: true }];
       const whole: Entry[] = await db.query(entries, letters().sort(byPages).paginate({ start: 0, end: 20 }));
-      expect(whole.map((row) => [row.fields?.pages ?? null, moment(row.filedAt).utc().date()])).toEqual([
+      expect(told(whole)).toEqual([
         [3, 12],
         [3, 11],
         [3, 10],
         [2, 15],
         [1, 21],
+        [0, 14],
+        [0, 13],
         [null, 19],
         [null, 17],
       ]);
+      expect(await pagedBy(byPages)).toEqual(whole.map((row) => row.id));
 
-      const pager = new CursorWindowPager<Entry>(entries, letters, byPages, { db });
-      const paged: string[] = [];
-      let anchor: CursorAnchor | null = null;
-      for (let windows = 0; windows < 10; windows++) {
-        const window: { rows: Entry[]; nextAnchor: CursorAnchor | null } = await pager.loadWindow(anchor, 2);
-        paged.push(...window.rows.map((row) => row.id));
-        anchor = window.nextAnchor;
-        if (anchor === null) {
-          break;
-        }
-      }
-      expect(paged).toEqual(whole.map((row) => row.id));
+      // The smallest first: its first window of two ends at a row of 0.
+      const smallestFirst = [{ field: 'fields' as const, property: 'pages' }];
+      const wholeUp: Entry[] = await db.query(entries, letters().sort(smallestFirst).paginate({ start: 0, end: 20 }));
+      expect(told(wholeUp)).toEqual([
+        [0, 14],
+        [0, 13],
+        [1, 21],
+        [2, 15],
+        [3, 12],
+        [3, 11],
+        [3, 10],
+        [null, 19],
+        [null, 17],
+      ]);
+      expect(await pagedBy(smallestFirst)).toEqual(wholeUp.map((row) => row.id));
 
       // By the day filed, behind a value of the property: the pager's own way on from an anchor, on the index rows' copies.
       const ofThreePages = new CursorWindowPager<Entry>(

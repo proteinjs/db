@@ -512,6 +512,21 @@ describe('the rebuild of a builder read from a text', () => {
     );
   });
 
+  it('a description that holds a question in two steps is not rebuilt: only the running code asks one', () => {
+    const asked = () =>
+      employees().caseWhen({
+        when: { field: 'department', operator: '=', value: 'Engineering' },
+        then: { field: 'salary', operator: '>', value: 50000 },
+        otherwise: true,
+      });
+
+    expect(() => QueryBuilder.rebuiltFrom(read(asked()), none)).toThrow(/no query was built/);
+    // The running code's own builder of the same question is written.
+    expect(asked().toSql({ dbName }).sql).toBe(
+      "SELECT * FROM `test`.`Employee` WHERE CASE WHEN `department` = 'Engineering' THEN `salary` > 50000 ELSE TRUE END;"
+    );
+  });
+
   it('a description that names a property of a column, in a condition or in a sort, is not rebuilt: it would be read as a part of the column itself', () => {
     const byAProperty = () =>
       employees().condition({ field: 'name', property: 'nickname', operator: '=', value: 'vee' });
