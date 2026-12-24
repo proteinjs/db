@@ -970,6 +970,40 @@ describe('a table whose JSON column declares a property index', () => {
       ]);
     });
 
+    test('a row one person adds inside another’s record is found by a property by every reader of that record, in the order asked, and no longer by one who has stopped being its reader; the system finds the rows of the records it names', async () => {
+      await standingFor(novel, 'pages', 'number');
+      const bensReadingOfAdas = await systemDb.insert(shelfGrants, { shelf: adasShelf._id, reader: ben });
+      actAs(ben);
+      await db.insert(books, { shelf: adasShelf, genre: novel, facts: { pages: 7 } });
+      await db.insert(books, { genre: novel, facts: { pages: 9 } });
+      actAs(ada);
+      await db.insert(books, { genre: novel, facts: { pages: 3 } });
+      /** The novels of the shelves a read names, by their pages. */
+      const novelsOf = (shelfIds: string[], desc = true) =>
+        new QueryBuilder<Book>(books.name)
+          .condition({ field: 'genre', operator: '=', value: novel._id })
+          .condition({ field: 'shelf', operator: 'IN', value: shelfIds })
+          .sort([{ field: 'facts', property: 'pages', desc }])
+          .paginate({ start: 0, end: 10 });
+      const pagesOf = (rows: Book[]) => rows.map((row) => row.facts?.pages);
+      const adas = adasShelf._id as string;
+      const bothShelves = [adas, bensShelf._id as string];
+
+      // Ada reads her own shelf alone: the other shelf she names answers her nothing.
+      expect(pagesOf(await db.query(books, novelsOf(bothShelves)))).toEqual([7, 3]);
+      actAs(ben);
+      expect(pagesOf(await db.query(books, novelsOf(bothShelves)))).toEqual([9, 7, 3]);
+      // Smallest first, through the one read index of a table whose rows belong to records.
+      expect(pagesOf(await db.query(books, novelsOf(bothShelves, false)))).toEqual([3, 7, 9]);
+      expect(pagesOf(await db.query(books, novelsOf([adas])))).toEqual([7, 3]);
+      expect(pagesOf(await systemDb.query(books, novelsOf(bothShelves)))).toEqual([9, 7, 3]);
+
+      await systemDb.delete(shelfGrants, { id: bensReadingOfAdas.id });
+
+      expect(pagesOf(await db.query(books, novelsOf(bothShelves)))).toEqual([9]);
+      expect(pagesOf(await db.query(books, novelsOf([adas])))).toEqual([]);
+    });
+
     test('a row moved to another record has its index rows under the new record and none under the old', async () => {
       await standingFor(novel, 'pages', 'number');
       await standingFor(novel, 'title', 'text');

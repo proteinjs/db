@@ -1,7 +1,11 @@
 import { SourceRepository } from '@proteinjs/reflection';
 import { Condition, QueryBuilder, Statement } from '@proteinjs/db-query';
 import { Db, DbDriver, DbDriverDmlStatementConfig, DbDriverQueryStatementConfig } from '../src/Db';
-import { PropertyIndexNotStandingError, PropertyNotIndexedError } from '../src/propertyIndex/PropertyIndexRead';
+import {
+  PropertyIndexNotStandingError,
+  PropertyIndexRead,
+  PropertyNotIndexedError,
+} from '../src/propertyIndex/PropertyIndexRead';
 import { Table, tableByName } from '../src/Table';
 import { Record, RecordSerializer, withRecordColumns } from '../src/Record';
 import { BooleanColumn, ObjectColumn, ReferenceArrayColumn, StringColumn } from '../src/Columns';
@@ -744,9 +748,82 @@ describe('a read by a property, by what is sent', () => {
     public indexes: Table<Ledger>['indexes'] = [{ columns: ['form'] }];
   })() as Table<Ledger>;
 
-  /** Keeps the text of every read it is handed, as the first driver would write it, and answers each from a script, in order. */
+  /** What the second stand-in kind's rule adds to a caller's read: its query of who may read which cabinet, a group that holds that query, or nothing. */
+  type CabinetRule = 'a query' | 'a group that holds a query' | 'nothing';
+  let cabinetRule: CabinetRule = 'a query';
+
+  interface CabinetReader extends Record {
+    cabinet: string;
+    reader: string;
+  }
+
+  /** Who may read the rows of a cabinet: one row for each reader. The cabinet's column is stored under a name of its own. */
+  const cabinetReaderTable = new (class extends Table<CabinetReader> {
+    public name = 'read_indexed_cabinet_reader';
+    public columns = withRecordColumns<CabinetReader>({
+      cabinet: new StringColumn('cabinet_id', {}, 36),
+      reader: new StringColumn('reader', {}, 36),
+    });
+  })() as Table<CabinetReader>;
+
+  const cabinetsAdaReads = () =>
+    new QueryBuilder<CabinetReader>(cabinetReaderTable.name)
+      .select({ fields: ['cabinet'] })
+      .condition({ field: 'reader', operator: '=', value: 'ada' });
+
+  /**
+   * A stand-in for the function of a kind whose rows belong to a record that several callers read:
+   * one column that says which cabinet a row is in, with a rule that narrows a caller's read by a
+   * query of the cabinets that caller reads.
+   */
+  const withCabinetColumns = (columns: any): any =>
+    Object.assign(
+      {
+        cabinet: new StringColumn(
+          'cabinet',
+          {
+            addToQuery: async (qb: QueryBuilder, runAsSystem: boolean) => {
+              if (runAsSystem || cabinetRule === 'nothing') {
+                return;
+              }
+              if (cabinetRule === 'a query') {
+                qb.condition({ field: 'cabinet', operator: 'IN', value: cabinetsAdaReads() });
+                return;
+              }
+              qb.or([
+                { field: 'cabinet', operator: 'IN', value: cabinetsAdaReads() },
+                { field: 'cabinet', operator: '=', value: 'open to all' },
+              ]);
+            },
+          },
+          36
+        ),
+      },
+      withRecordColumns<any>(columns)
+    );
+
+  interface Folder extends Record {
+    cabinet?: string;
+    form?: string | null;
+    facts?: { [property: string]: unknown } | null;
+  }
+
+  const folderTable = new (class extends Table<Folder> {
+    public name = 'read_indexed_folder';
+    public auth: Table<Folder>['auth'] = { db: { all: 'public' } };
+    public columns: Table<Folder>['columns'] = withCabinetColumns({
+      form: new StringColumn('form'),
+      facts: new ObjectColumn<Folder['facts']>('facts', {
+        propertyIndex: { kind: 'form', columns: withCabinetColumns },
+      }),
+    });
+    public indexes: Table<Folder>['indexes'] = [{ columns: ['form'] }];
+  })() as Table<Folder>;
+
+  /** Keeps every read it is handed, as the first driver would write it (its text, and the values it binds), and answers each from a script, in order. */
   class ScriptedReads extends RecordingDriver {
     read: string[] = [];
+    bound: unknown[][] = [];
     answers: { [storedName: string]: unknown }[][] = [];
 
     async runQuery(generateStatement?: (config: DbDriverQueryStatementConfig) => Statement): Promise<never[]> {
@@ -754,7 +831,7 @@ describe('a read by a property, by what is sent', () => {
         return [];
       }
 
-      const { sql } = generateStatement({
+      const { sql, namedParams } = generateStatement({
         useParams: true,
         useNamedParams: true,
         prefixTablesWithDb: false,
@@ -763,7 +840,13 @@ describe('a read by a property, by what is sent', () => {
         throughIndexExpression: (indexName) => `@{FORCE_INDEX=${indexName}}`,
       });
       this.read.push(sql);
+      this.bound.push(Object.values(namedParams?.params ?? {}));
       return (this.answers.shift() ?? []) as never[];
+    }
+
+    /** The table each read was of, in the order sent. */
+    tablesRead(): (string | undefined)[] {
+      return this.read.map((sql) => /FROM `(\w+)`/.exec(sql)?.[1]);
     }
   }
 
@@ -779,26 +862,56 @@ describe('a read by a property, by what is sent', () => {
       .condition({ field: 'form', operator: '=', value: 'letter' })
       .sort([{ field: 'facts', property: 'pages', desc: true }]);
 
-  /** A caller's Db over a scripted driver, with the ledger table as the one table this start declares in source. */
-  const asACaller = async <V>(driver: DbDriver, act: (db: Db<Ledger>) => Promise<V>): Promise<V> => {
+  /** Folders of one form by their pages, the largest first, in the cabinets a read names, where it names any. */
+  const foldersByPages = (cabinets?: string[]) => {
+    const qb = new QueryBuilder<Folder>(folderTable.name).condition({ field: 'form', operator: '=', value: 'letter' });
+    if (cabinets) {
+      qb.condition({ field: 'cabinet', operator: 'IN', value: cabinets });
+    }
+    return qb.sort([{ field: 'facts', property: 'pages', desc: true }]).paginate({ start: 0, end: 2 });
+  };
+  const indexRowOf = (rowId: string, pages: number) => ({
+    row_id: rowId,
+    empty: false,
+    text_value: '',
+    number_value: pages,
+    time_value: '0001-01-01T00:00:00.000Z',
+  });
+  const FOLDER_PROPERTIES = 'read_indexed_folder_facts_properties';
+  const FOLDER_INDEX = 'read_indexed_folder_facts_index';
+
+  /** The tables this start declares in source, for these cases alone. */
+  const declared: Table<any>[] = [ledgerTable, folderTable, cabinetReaderTable];
+
+  /** A Db over a scripted driver, a caller's unless the system's is asked for. */
+  const asACaller = async <V>(driver: DbDriver, act: (db: Db<any>) => Promise<V>, asSystem = false): Promise<V> => {
     const objects = jest
       .spyOn(SourceRepository.get(), 'objects')
-      .mockImplementation(((type: string) => (type === '@proteinjs/db/Table' ? [ledgerTable] : [])) as any);
+      .mockImplementation(((type: string) => (type === '@proteinjs/db/Table' ? declared : [])) as any);
     try {
       return await act(
-        new Db<Ledger>(
+        new Db<any>(
           driver,
-          (tableName) => (tableName === ledgerTable.name ? ledgerTable : tableByName(tableName)),
-          new TestTransactionContextFactory()
+          (tableName) => declared.find((table) => table.name === tableName) ?? tableByName(tableName),
+          new TestTransactionContextFactory(),
+          asSystem
         )
       );
     } finally {
       objects.mockRestore();
     }
   };
+  const asTheSystem = <V>(driver: DbDriver, act: (db: Db<any>) => Promise<V>): Promise<V> =>
+    asACaller(driver, act, true);
+
+  /** The read's own steps, reached as these suites reach a private member: by a typed cast, never by a public method. */
+  type PropertyIndexReadInternals = {
+    askedFirst(plan: unknown, indexQb: QueryBuilder<any>, rule: unknown): Promise<boolean>;
+  };
 
   beforeEach(() => {
     readable = ['ada'];
+    cabinetRule = 'a query';
   });
 
   test('a window of a table whose kind’s rule adds a value: the properties named, then the index table’s rows through the read index it names with the rule’s value as an equals, then the rows by their ids as the caller', async () => {
@@ -833,6 +946,14 @@ describe('a read by a property, by what is sent', () => {
     expect(indexRows).toMatch(/LIMIT 2 OFFSET 0;$/);
     // the rows are read by their ids under the table's own rule, as any read of the table is
     expect(rowsById).toMatch(/FROM `read_indexed_ledger` WHERE `id` IN UNNEST\(@\w+\) AND `keeper` IN UNNEST/);
+
+    // A caller whose rule gives no value reads nobody's rows: nothing is sent.
+    readable = [];
+    const nobodys = new ScriptedReads();
+    expect(
+      await asACaller(nobodys, (db) => db.query(ledgerTable, lettersByPages().paginate({ start: 0, end: 2 })))
+    ).toEqual([]);
+    expect(nobodys.read).toEqual([]);
   });
 
   test.each<[string, () => QueryBuilder<Ledger>, { [storedName: string]: unknown }[][], RegExp, number]>([
@@ -935,12 +1056,169 @@ describe('a read by a property, by what is sent', () => {
       asACaller(building, (db) => db.query(ledgerTable, lettersByPages().paginate({ start: 0, end: 2 })))
     ).rejects.toBeInstanceOf(PropertyIndexNotStandingError);
 
+    // What the rule added is read before anything is sent, so this one sends nothing at all.
     readable = ['ada', 'everybody'];
     const severalScopes = new ScriptedReads();
-    severalScopes.answers = [[registered('standing')]];
     await expect(
       asACaller(severalScopes, (db) => db.query(ledgerTable, lettersByPages().paginate({ start: 0, end: 2 })))
     ).rejects.toThrow(/gives several values for 'keeper' at once/);
-    expect(severalScopes.read).toHaveLength(1);
+    expect(severalScopes.read).toEqual([]);
   });
+
+  test('a window of a table whose kind’s rule adds a query: after the properties, the rule’s own query is sent alone, asking only about the cabinets the read names; what it answers then leads the index table’s statement as values, one as an equals and several as a list; and it is asked once, however many windows of index rows the read takes', async () => {
+    const driver = new ScriptedReads();
+    driver.answers = [
+      [registered('standing')],
+      // Two rows for one cabinet, as a reader named on it twice gives: each cabinet is kept once.
+      [{ cabinet_id: 'c-1' }, { cabinet_id: 'c-3' }, { cabinet_id: 'c-1' }],
+      [indexRowOf('row-9', 9), indexRowOf('row-7', 7)],
+      // The caller's own read answers one of the two rows, so a second window of index rows is read.
+      [{ id: 'row-7', form: 'letter', cabinet: 'c-1' }],
+      [indexRowOf('row-5', 5)],
+      [{ id: 'row-5', form: 'letter', cabinet: 'c-3' }],
+    ];
+
+    const rows = await asACaller(driver, (db) => db.query(folderTable, foldersByPages(['c-1', 'c-2', 'c-3'])));
+
+    expect(rows.map((row) => row.id)).toEqual(['row-7', 'row-5']);
+    expect(driver.tablesRead()).toEqual([
+      FOLDER_PROPERTIES,
+      cabinetReaderTable.name,
+      FOLDER_INDEX,
+      folderTable.name,
+      FOLDER_INDEX,
+      folderTable.name,
+    ]);
+    // the rule's own query, as the rule made it, with the read's cabinets on the column it selects
+    const [, rulesQuery, indexRows] = driver.read;
+    expect(rulesQuery).toContain('SELECT `cabinet_id` FROM `read_indexed_cabinet_reader`');
+    expect(rulesQuery).toMatch(/`reader` = @\w+/);
+    expect(rulesQuery).toMatch(/`cabinet_id` IN UNNEST\(@\w+\)/);
+    expect(driver.bound[1]).toContainEqual(['c-1', 'c-2', 'c-3']);
+    // the index table's statement, in each window: the cabinets answered, as values, and no query
+    expect(indexRows).toMatch(/`cabinet` IN UNNEST\(@\w+\)/);
+    for (const window of [2, 4]) {
+      expect(driver.read[window]).not.toMatch(/\(SELECT/);
+      expect(driver.bound[window]).toContainEqual(['c-1', 'c-3']);
+      expect(driver.bound[window]).not.toContainEqual(['c-1', 'c-2', 'c-3']);
+    }
+
+    const oneAnswered = new ScriptedReads();
+    oneAnswered.answers = [[registered('standing')], [{ cabinet_id: 'c-2' }]];
+    await asACaller(oneAnswered, (db) => db.query(folderTable, foldersByPages(['c-1', 'c-2'])));
+
+    expect(oneAnswered.tablesRead()).toEqual([FOLDER_PROPERTIES, cabinetReaderTable.name, FOLDER_INDEX]);
+    expect(oneAnswered.read[2]).toMatch(/`cabinet` = @\w+/);
+    expect(oneAnswered.read[2]).not.toMatch(/`cabinet` IN|\(SELECT/);
+    expect(oneAnswered.bound[2]).toContain('c-2');
+    expect(oneAnswered.bound[2]).not.toContain('c-1');
+  });
+
+  test('none of the cabinets a read names is answered: a condition that matches nothing stands on the index builder where the rule’s stood, and nothing is sent to the index table; a read that names an empty list of cabinets sends nothing at all', async () => {
+    const askedFirst = jest.spyOn(PropertyIndexRead.prototype as unknown as PropertyIndexReadInternals, 'askedFirst');
+    try {
+      const driver = new ScriptedReads();
+      driver.answers = [[registered('standing')], []];
+
+      expect(await asACaller(driver, (db) => db.query(folderTable, foldersByPages(['c-1', 'c-2'])))).toEqual([]);
+
+      expect(driver.tablesRead()).toEqual([FOLDER_PROPERTIES, cabinetReaderTable.name]);
+      const indexQb = askedFirst.mock.calls[0][1];
+      const where = indexQb.toWhereClause({ useParams: true, useNamedParams: true }).sql;
+      expect(where).toContain('1=0');
+      expect(where).not.toMatch(/\(SELECT|`cabinet`/);
+    } finally {
+      askedFirst.mockRestore();
+    }
+
+    // A list the caller gives that is empty, of cabinets or of a property's values: nothing is asked of anybody.
+    for (const emptyList of [
+      foldersByPages([]),
+      foldersByPages(['c-1']).condition({ field: 'facts', property: 'pages', operator: 'IN', value: [] }),
+    ]) {
+      const nothingSent = new ScriptedReads();
+      expect(await asACaller(nothingSent, (db) => db.query(folderTable, emptyList))).toEqual([]);
+      expect(nothingSent.read).toEqual([]);
+    }
+  });
+
+  test('where the rule adds nothing, for the system and with the rule switched off, no query of it is asked and the cabinets the read names lead as they came', async () => {
+    const system = new ScriptedReads();
+    system.answers = [[registered('standing')]];
+    await asTheSystem(system, (db) => db.query(folderTable, foldersByPages(['c-1', 'c-2'])));
+
+    expect(system.tablesRead()).toEqual([FOLDER_PROPERTIES, FOLDER_INDEX]);
+    expect(system.bound[1]).toContainEqual(['c-1', 'c-2']);
+
+    cabinetRule = 'nothing';
+    const ruleOff = new ScriptedReads();
+    ruleOff.answers = [[registered('standing')]];
+    await asACaller(ruleOff, (db) => db.query(folderTable, foldersByPages(['c-1'])));
+
+    expect(ruleOff.tablesRead()).toEqual([FOLDER_PROPERTIES, FOLDER_INDEX]);
+    expect(ruleOff.read[1]).toMatch(/`cabinet` = @\w+/);
+  });
+
+  test.each<[string, CabinetRule, boolean, boolean, string[] | undefined, RegExp]>([
+    [
+      'a rule that adds a group that holds a query',
+      'a group that holds a query',
+      false,
+      false,
+      ['c-1'],
+      /adds a query in a form that is not served/,
+    ],
+    [
+      'a rule’s query whose selected column carries a query transform',
+      'a query',
+      true,
+      false,
+      ['c-1'],
+      /adds a query in a form that is not served/,
+    ],
+    [
+      'a read that names no cabinet, for a caller whose rule adds a query',
+      'a query',
+      false,
+      false,
+      undefined,
+      /nothing says whose rows are read/,
+    ],
+    [
+      'a read that names no cabinet, for the system',
+      'a query',
+      false,
+      true,
+      undefined,
+      /nothing says whose rows are read/,
+    ],
+    [
+      'a read that names no cabinet, with the rule switched off',
+      'nothing',
+      false,
+      false,
+      undefined,
+      /nothing says whose rows are read/,
+    ],
+  ])(
+    'refused by name before any statement at all: %s',
+    async (_name, rule, selectedColumnTransformed, asSystem, cabinets, reason) => {
+      cabinetRule = rule;
+      const selectedColumn = cabinetReaderTable.columns.cabinet as { queryTransform?: unknown };
+      if (selectedColumnTransformed) {
+        selectedColumn.queryTransform = () => ({});
+      }
+      try {
+        const driver = new ScriptedReads();
+
+        await expect(
+          asACaller(driver, (db) => db.query(folderTable, foldersByPages(cabinets)), asSystem)
+        ).rejects.toThrow(reason);
+
+        expect(driver.read).toEqual([]);
+      } finally {
+        delete selectedColumn.queryTransform;
+      }
+    }
+  );
 });

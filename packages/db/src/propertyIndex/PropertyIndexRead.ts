@@ -60,14 +60,21 @@ export type PropertyIndexReadRuntime = {
   rows: (table: Table<any>, qb: QueryBuilder<any>, options?: any) => Promise<any[]>;
   /** A read of a table the library made, as the system, on the caller's transaction context. */
   systemRows: (table: Table<any>, qb: QueryBuilder<any>) => Promise<any[]>;
+  /**
+   * What a query the running code made answers, read as the system on the caller's transaction
+   * context, with no record made of a row: each row by its columns' stored names.
+   */
+  systemRawRows: (table: Table<any>, qb: QueryBuilder<any>) => Promise<{ [storedName: string]: unknown }[]>;
   /** A table's own column queries, added to a builder as the caller. */
   addColumnQueries: (table: Table<any>, qb: QueryBuilder<any>) => Promise<void>;
+  /** A table by its name, as the `Db` finds it. */
+  getTable: (tableName: string) => Table<any>;
 };
 
 /** One part of the order a read's index rows are read in, in the index table's own terms. */
 type OrderPart = { field: string; desc: boolean; nullable: boolean };
 
-/** What a read by a property was planned as, before any statement of the index table is written. */
+/** What a read by a property was planned as, read off the caller's parts alone: no statement is sent for it. */
 type Plan = {
   /** The declaring table's name, for a refusal's words. */
   tableName: string;
@@ -76,9 +83,9 @@ type Plan = {
   kind: string;
   /** How many rows the caller's window asks for. */
   window: number;
-  /** The property whose range the read walks, with its registered type. */
-  driving: { property: string; type: PropertyIndexType };
-  /** The caller's conditions on the driving property. */
+  /** The property whose range the read walks. */
+  property: string;
+  /** The caller's conditions on that property. */
   drivingConditions: any[];
   /** The caller's conditions on columns of the row that the index rows hold, by the index table's property. */
   copied: { field: string; operator: string; value: unknown; empty: boolean; caseSensitive: boolean }[];
@@ -87,28 +94,46 @@ type Plan = {
   index: string;
 };
 
+/** The property whose range a read walks, with the type it is registered with. */
+type Driving = { property: string; type: PropertyIndexType };
+
+/** What the index table's own rule left on the index builder, read by a look at its parts before and after. */
+type Ruled = {
+  /** The place of the one query the rule added, which the read asks first; undefined where it added none. */
+  query?: string;
+  /** The places of the caller's own conditions on the leading column. */
+  callers: string[];
+};
+
 /**
  * A read of rows by a property of a column's JSON value (`ColumnOptions.propertyIndex`): a builder
  * whose condition or sort names a `property`, handed to `Db.query`, `Db.get` or the pager.
  *
  * THE INDEX ROWS ANSWER WHICH ROWS AND IN WHAT ORDER; THE TABLE ANSWERS THE ROWS THEMSELVES AND WHO
- * MAY READ THEM. For one window the read sends, in order:
+ * MAY READ THEM. The index table is a table of the declaring table's kind, so its own rule is run
+ * on its builder as the caller before anything is sent. For one window the read then sends, in
+ * order:
  *
  * 1. the properties table's rows of the properties named, as the system: a property nobody added,
  *    and one whose index rows do not stand yet, are each refused by a typed error;
- * 2. the index table's statement, as the system: a window of row ids in the order asked, through
- *    the read index it names, bounded by the index table's own rule, which is run on its builder
- *    as the caller first (the index table is a table of the declaring table's kind);
- * 3. the rows of those ids through the caller's own read of the table, so the table's auth block,
+ * 2. where the rule added a query (a kind whose rows belong to a record that several callers
+ *    read), that query, first and alone, as the system, with the values the read names on the
+ *    column it selects: what it answers is written where the rule's condition stood, as values;
+ * 3. the index table's statement, as the system: a window of row ids in the order asked, through
+ *    the read index it names. It holds the rule's values and never a query that a rule added;
+ * 4. the rows of those ids through the caller's own read of the table, so the table's auth block,
  *    every column's query and the caller's read options stand on every row answered.
  *
  * The rows come back in the index rows' order. Where the caller's read answers fewer rows than ids
  * were read and the window of index rows was full, the next window of index rows is read from the
  * last one's place, twice as long, until the caller's window is full or the index rows end: an
- * answer shorter than its window means the list ended.
+ * answer shorter than its window means the list ended. The rule's query is asked once for a read,
+ * however many windows of index rows it takes.
  *
- * What is not served is refused by name before any statement is sent
- * ({@link PropertyReadRefusedError}); nothing is ever scanned in its place.
+ * What is not served is refused by name ({@link PropertyReadRefusedError}); nothing is ever scanned
+ * in its place. A refusal that reads the caller's parts and the rule's alone is thrown before any
+ * statement; one that needs a property's registered type, before any statement of the rule's query
+ * or of the index table.
  */
 export class PropertyIndexRead {
   private static readonly VALUE_COLUMNS: { [type in PropertyIndexType]: string } = {
@@ -134,9 +159,21 @@ export class PropertyIndexRead {
    * @param oneRow the caller asks for one row and gave no window (`Db.get`)
    */
   async rows<T>(table: Table<any>, qb: QueryBuilder<any>, options?: any, oneRow = false): Promise<T[]> {
-    const plan = await this.planned(table, qb, oneRow);
+    const plan = this.planned(table, qb, oneRow);
+    // A list of the caller's that is empty answers no rows: nothing is run and nothing is sent.
+    if (this.matchesNothing(qb)) {
+      return [];
+    }
+
     const indexQb = this.indexBuilder(plan);
-    if (!(await this.led(table, plan, indexQb))) {
+    const rule = await this.ruled(plan, indexQb);
+    if (this.matchesNothing(indexQb)) {
+      return [];
+    }
+
+    const type = await this.registeredType(plan);
+    this.addDriving(plan, { property: plan.property, type }, indexQb);
+    if (!(await this.askedFirst(plan, indexQb, rule))) {
       return [];
     }
 
@@ -179,8 +216,8 @@ export class PropertyIndexRead {
     }
   }
 
-  /** What `qb` asks, read off its parts; every refusal by name is thrown here, before any statement of the index table. */
-  private async planned(table: Table<any>, qb: QueryBuilder<any>, oneRow: boolean): Promise<Plan> {
+  /** What `qb` asks, read off its parts; every refusal by name that reads them alone is thrown here, and nothing is sent. */
+  private planned(table: Table<any>, qb: QueryBuilder<any>, oneRow: boolean): Plan {
     const parts: any[] = (qb.graph.successors(qb.rootId) || []).map((id: string) => qb.graph.node(id));
     const propertyParts = [
       ...parts.filter((part) => part.type === 'CONDITION' && part.property !== undefined),
@@ -303,7 +340,6 @@ export class PropertyIndexRead {
       refuse(`conditions on more than one property ('${drivingName}' and '${others[0].property}') are not served`);
     }
 
-    const type = await this.registeredType(table, shape, kind, drivingName);
     const valueDesc = sort && sort.property !== undefined ? !!sort.desc : true;
     const order: OrderPart[] = [];
     if (!sort || sort.property !== undefined) {
@@ -327,7 +363,7 @@ export class PropertyIndexRead {
       shape,
       kind,
       window,
-      driving: { property: drivingName, type },
+      property: drivingName,
       drivingConditions: conditions,
       copied,
       order,
@@ -336,15 +372,15 @@ export class PropertyIndexRead {
   }
 
   /**
-   * The index table's builder for a plan: the kind, the driving property with its pins, the
-   * caller's conditions on the copies, the order, the columns of that order, and the index named.
-   * The window is set by the read, round by round.
+   * The index table's builder for a plan: the kind, the property, the caller's conditions on the
+   * copies, the order, the columns of that order, and the index named. The property's own
+   * conditions join it once its registered type is read ({@link addDriving}); the window is set
+   * by the read, round by round.
    */
   private indexBuilder(plan: Plan): QueryBuilder<any> {
     const indexQb = new QueryBuilder<any>(plan.shape.indexTable.name)
       .condition({ field: 'kind', operator: '=', value: plan.kind })
-      .condition({ field: 'property', operator: '=', value: plan.driving.property });
-    this.addDriving(plan, indexQb);
+      .condition({ field: 'property', operator: '=', value: plan.property });
     for (const condition of plan.copied) {
       indexQb.condition(
         {
@@ -369,8 +405,8 @@ export class PropertyIndexRead {
    * keeps every such condition inside one range of the read index. A read with no condition on the
    * property walks its whole range, the rows with no value last.
    */
-  private addDriving(plan: Plan, indexQb: QueryBuilder<any>): void {
-    const { property, type } = plan.driving;
+  private addDriving(plan: Plan, driving: Driving, indexQb: QueryBuilder<any>): void {
+    const { property, type } = driving;
     const column = PropertyIndexRead.VALUE_COLUMNS[type];
     const none = this.values.none();
     const fillers: { [column: string]: unknown } = {
@@ -409,7 +445,7 @@ export class PropertyIndexRead {
         continue;
       }
 
-      const typed = (raw: unknown) => this.compared(plan, raw, refuse);
+      const typed = (raw: unknown) => this.compared(driving, raw, refuse);
       switch (operator) {
         case '=':
         case '<>':
@@ -436,7 +472,7 @@ export class PropertyIndexRead {
           break;
         case 'LIKE':
         case 'NOT LIKE':
-          this.addStartsWith(plan, indexQb, column, operator === 'NOT LIKE', condition.value, refuse);
+          this.addStartsWith(driving, indexQb, column, operator === 'NOT LIKE', condition.value, refuse);
           break;
         default:
           refuse(`'${operator}' on the property '${property}' is not served`);
@@ -450,15 +486,15 @@ export class PropertyIndexRead {
    * equals; a wildcard a backslash escapes is a letter. Any other wildcard is refused by name.
    */
   private addStartsWith(
-    plan: Plan,
+    driving: Driving,
     indexQb: QueryBuilder<any>,
     column: string,
     negated: boolean,
     pattern: unknown,
     refuse: (reason: string) => never
   ): void {
-    if (plan.driving.type !== 'text' || typeof pattern !== 'string') {
-      refuse(`LIKE on the property '${plan.driving.property}' compares a text property with a text`);
+    if (driving.type !== 'text' || typeof pattern !== 'string') {
+      refuse(`LIKE on the property '${driving.property}' compares a text property with a text`);
     }
 
     let letters = '';
@@ -472,14 +508,14 @@ export class PropertyIndexRead {
         startsWith = true;
       } else if (character === '%' || character === '_') {
         refuse(
-          `LIKE '${text}' on the property '${plan.driving.property}': a text that starts with given letters is served (one '%', at the end); a text that contains is not`
+          `LIKE '${text}' on the property '${driving.property}': a text that starts with given letters is served (one '%', at the end); a text that contains is not`
         );
       } else {
         letters += character;
       }
     }
 
-    const from = this.compared(plan, letters, refuse) as string;
+    const from = this.compared(driving, letters, refuse) as string;
     if (!startsWith) {
       indexQb.condition({ field: column, operator: negated ? '<>' : '=', value: from as any });
       return;
@@ -515,8 +551,8 @@ export class PropertyIndexRead {
    * by the one reading the keeper writes by. A text is folded; one that folds to the column's
    * width or more is refused, since the column holds a cut text past that.
    */
-  private compared(plan: Plan, raw: unknown, refuse: (reason: string) => never): string | number | Date {
-    const { property, type } = plan.driving;
+  private compared(driving: Driving, raw: unknown, refuse: (reason: string) => never): string | number | Date {
+    const { property, type } = driving;
     if (type === 'text') {
       if (typeof raw !== 'string') {
         return refuse(`the text property '${property}' is compared with a text`);
@@ -554,62 +590,74 @@ export class PropertyIndexRead {
   }
 
   /**
-   * The index table's own rule, run on the index builder as the caller, and what leads the
-   * statement after it. False where nothing can be answered and no statement is to be sent.
+   * The index table's own rule, run on the index builder as the caller, and what then says whose
+   * rows are read. Nothing is sent here.
    *
    * The leading column is the first column of the table's kind that the keeper copies from the
-   * row. What the rule added is read by a look at the builder's parts before and after:
-   * - one value on the leading column leads, written as an equals; several are refused by name;
-   * - nothing on it: the caller's own values on that column lead as they came, one as an equals
-   *   and several as a list; a list that is empty answers no rows, and none at all is refused by name;
-   * - a part that holds a query is refused by name.
+   * row: the read index is sought by it. What the rule added is read by a look at the builder's
+   * parts before and after, so a group is seen as what it is:
+   * - one value on the leading column: it leads, written as an equals; several at once are
+   *   refused by name;
+   * - a query: ONE REFUSAL BY NAME for every part the rule added that holds a query, unless it is
+   *   the one form the read asks first ({@link askedFirst}) and the only such part: a condition
+   *   directly under the root, on the leading column, an IN of a query the running code made that
+   *   selects one column and otherwise says only which rows, with no query transform on either
+   *   column (the phase that applies one has run by then, so what the read writes on those columns
+   *   is never transformed). The read must then name values on that column itself, so the rule's
+   *   query is never asked about rows the read did not name;
+   * - nothing on it: the caller's own values on that column lead as they came.
+   * A value given once is written as an equals, so the read index is sought by it as one range.
+   * Where neither the rule nor the caller gives a value, the read is refused by name.
    */
-  private async led(table: Table<any>, plan: Plan, indexQb: QueryBuilder<any>): Promise<boolean> {
-    const indexTable = plan.shape.indexTable;
+  private async ruled(plan: Plan, indexQb: QueryBuilder<any>): Promise<Ruled> {
     const refuse = (reason: string): never => {
-      throw new PropertyReadRefusedError(table.name, plan.shape.column, reason);
+      throw new PropertyReadRefusedError(plan.tableName, plan.shape.column, reason);
     };
     const partIds = (): string[] => indexQb.graph.successors(indexQb.rootId) || [];
     const before = partIds();
-    await this.runtime.addColumnQueries(indexTable, indexQb);
+    await this.runtime.addColumnQueries(plan.shape.indexTable, indexQb);
     const added = partIds().filter((id) => !before.includes(id));
-    for (const id of added) {
-      if (this.holdsAQuery(indexQb, id)) {
-        refuse(`the rule of its index table adds a query, which is not served`);
-      }
+
+    const lead = plan.shape.scoping.length > 0 ? plan.shape.scoping[0] : undefined;
+    const withAQuery = added.filter((id) => this.holdsAQuery(indexQb, id));
+    if (
+      withAQuery.length > 1 ||
+      (withAQuery.length === 1 && !(lead && this.isAskedFirst(indexQb, withAQuery[0], lead.derived)))
+    ) {
+      refuse(
+        `the rule of its index table adds a query in a form that is not served: served is one condition at the root on the column that leads its index rows, an IN of a query that selects one column and otherwise says only which rows, with no query transform on either column`
+      );
     }
-    if (plan.shape.scoping.length === 0) {
-      return true;
+    if (!lead) {
+      return { callers: [] };
     }
 
-    const lead = plan.shape.scoping[0].derived;
     const onTheLead = (ids: string[]) =>
       ids.filter((id) => {
         const node: any = indexQb.graph.node(id);
-        return node.type === 'CONDITION' && String(node.field) === lead;
+        return node.type === 'CONDITION' && String(node.field) === lead.derived;
       });
-    const theRules = onTheLead(added);
-    const leading = theRules.length > 0 ? theRules : onTheLead(before);
-    if (leading.length === 0) {
+    const callers = onTheLead(before);
+    const theRules = onTheLead(added).filter((id) => !withAQuery.includes(id));
+    if (callers.length === 0 && (theRules.length === 0 || withAQuery.length === 1)) {
       refuse(
-        `nothing says whose rows are read: neither the rule of its index table nor a condition at its root gives a value for '${plan.shape.scoping[0].base}'`
+        `nothing says whose rows are read: a condition at its root gives '${lead.base}' as an equals or as a list of values, or the rule of its index table adds one value for it`
       );
     }
 
-    for (const id of leading) {
+    for (const id of [...theRules, ...callers]) {
       const node: any = indexQb.graph.node(id);
       if (node.empty) {
-        return false;
+        continue;
       }
       if (node.operator !== '=' && node.operator !== 'IN') {
-        refuse(`'${plan.shape.scoping[0].base}' is given as an equals or as a list of values`);
+        refuse(`'${lead.base}' is given as an equals or as a list of values`);
       }
       const values: unknown[] = Array.isArray(node.value) ? node.value : [node.value];
-      if (theRules.length > 0 && values.length > 1) {
-        refuse(`the rule of its index table gives several values for '${lead}' at once, which is not served`);
+      if (theRules.includes(id) && values.length > 1) {
+        refuse(`the rule of its index table gives several values for '${lead.derived}' at once, which is not served`);
       }
       if (values.length === 1) {
-        // One value is written as an equals: the read index is then sought by it as one range.
         indexQb.replaceCondition(
           id,
           { field: node.field, operator: '=', value: values[0] as any },
@@ -618,16 +666,66 @@ export class PropertyIndexRead {
       }
     }
 
-    return true;
+    return { query: withAQuery[0], callers };
   }
 
-  /** The type a property is registered with for a kind; refused by a typed error where it is not, or does not stand. */
-  private async registeredType(
-    table: Table<any>,
-    shape: PropertyIndexShape,
-    kind: string,
-    property: string
-  ): Promise<PropertyIndexType> {
+  /**
+   * The rule's query, asked first. Where the rule added none there is nothing to ask, and what
+   * {@link ruled} left leads. False where nothing can be answered: nothing more is then sent.
+   *
+   * `x IN (a query of f) AND x IN (the read's values)` names the same rows as `x IN (the values
+   * that query answers once it also asks f IN (the read's values))`. So:
+   * 1. the caller's own conditions on the leading column are added to the rule's own builder, on
+   *    the one column it selects, and that builder is sent alone, as the system: it asks only
+   *    about the values the read named;
+   * 2. the values it answers, each once, are ALWAYS written where the rule's condition stood,
+   *    through the builder's own normalization: one as an equals, several as a list, none as a
+   *    condition that matches nothing. The index builder is bounded by what it holds, whatever
+   *    its caller then does;
+   * 3. the caller's own conditions on that column leave the index builder, with their open
+   *    places: the answer holds them.
+   */
+  private async askedFirst(plan: Plan, indexQb: QueryBuilder<any>, rule: Ruled): Promise<boolean> {
+    if (rule.query === undefined) {
+      return true;
+    }
+
+    const ruleQb: QueryBuilder<any> = (indexQb.graph.node(rule.query) as any).value;
+    const selected = this.oneSelectedField(ruleQb) as string;
+    for (const id of rule.callers) {
+      const own: any = indexQb.graph.node(id);
+      ruleQb.condition(
+        { field: selected, operator: own.operator, value: own.value },
+        undefined,
+        own.caseSensitive !== false
+      );
+    }
+
+    const ruleTable = this.runtime.getTable(ruleQb.tableName);
+    const storedName: string = (ruleTable.columns as any)[selected].name;
+    const answered: unknown[] = [];
+    for (const row of await this.runtime.systemRawRows(ruleTable, ruleQb)) {
+      const value = row[storedName];
+      if (value !== null && value !== undefined && !answered.includes(value)) {
+        answered.push(value);
+      }
+    }
+
+    indexQb.replaceCondition(rule.query, {
+      field: plan.shape.scoping[0].derived,
+      operator: answered.length === 1 ? '=' : 'IN',
+      value: (answered.length === 1 ? answered[0] : answered) as any,
+    });
+    for (const id of rule.callers) {
+      indexQb.removeRootCondition(id);
+    }
+
+    return !this.matchesNothing(indexQb);
+  }
+
+  /** The type the plan's property is registered with for its kind; refused by a typed error where it is not, or does not stand. */
+  private async registeredType(plan: Plan): Promise<PropertyIndexType> {
+    const { shape, kind, property } = plan;
     const registered: IndexedProperty[] = await this.runtime.systemRows(
       shape.propertiesTable,
       new QueryBuilder<IndexedProperty>(shape.propertiesTable.name)
@@ -636,13 +734,62 @@ export class PropertyIndexRead {
     );
     const found = registered.filter((candidate) => candidate.property === property)[0];
     if (!found || found.state === 'removing') {
-      throw new PropertyNotIndexedError(table.name, shape.column, kind, property);
+      throw new PropertyNotIndexedError(plan.tableName, shape.column, kind, property);
     }
     if (found.state !== 'standing') {
-      throw new PropertyIndexNotStandingError(table.name, shape.column, kind, property);
+      throw new PropertyIndexNotStandingError(plan.tableName, shape.column, kind, property);
     }
 
     return found.propertyType;
+  }
+
+  /**
+   * Whether a part the rule added is the one form of a query the read asks first: see
+   * {@link ruled}. Worded on what a builder holds: it names no kind and no table.
+   */
+  private isAskedFirst(indexQb: QueryBuilder<any>, partId: string, lead: string): boolean {
+    const node: any = indexQb.graph.node(partId);
+    if (node?.type !== 'CONDITION' || String(node.field) !== lead || node.operator !== 'IN') {
+      return false;
+    }
+    if (!isInstanceOf(node.value, QueryBuilder) || !QueryBuilder.isTheCodesOwn(node.value)) {
+      return false;
+    }
+
+    const ruleQb: QueryBuilder<any> = node.value;
+    const selected = this.oneSelectedField(ruleQb);
+    return (
+      selected !== undefined &&
+      !this.hasAQueryTransform(indexQb.tableName, lead) &&
+      !this.hasAQueryTransform(ruleQb.tableName, selected)
+    );
+  }
+
+  /** The one column a query selects, where it selects one and otherwise says only which rows; undefined for any other query. */
+  private oneSelectedField(qb: QueryBuilder<any>): string | undefined {
+    const parts: any[] = (qb.graph.successors(qb.rootId) || []).map((id: string) => qb.graph.node(id));
+    const selects = parts.filter((part) => part.type === 'SELECT');
+    const saysOnlyWhichRows = parts.every((part) => ['SELECT', 'CONDITION', 'LOGICAL'].includes(part.type));
+    return saysOnlyWhichRows &&
+      selects.length === 1 &&
+      Array.isArray(selects[0].fields) &&
+      selects[0].fields.length === 1
+      ? String(selects[0].fields[0])
+      : undefined;
+  }
+
+  /** Whether a column of a table carries a query transform. */
+  private hasAQueryTransform(tableName: string, columnPropertyName: string): boolean {
+    const column = (this.runtime.getTable(tableName).columns as any)[columnPropertyName];
+    return column?.queryTransform !== undefined;
+  }
+
+  /** Whether a builder's root holds a condition that matches nothing: a list that is empty. No statement is sent for one. */
+  private matchesNothing(qb: QueryBuilder<any>): boolean {
+    return (qb.graph.successors(qb.rootId) || []).some((id: string) => {
+      const node: any = qb.graph.node(id);
+      return node?.type === 'CONDITION' && node.empty === true;
+    });
   }
 
   /**
