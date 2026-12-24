@@ -1,6 +1,8 @@
 import moment from 'moment';
 import { SourceRepository } from '@proteinjs/reflection';
 import {
+  CursorAnchor,
+  CursorWindowPager,
   DateTimeColumn,
   Db,
   DynamicReferenceColumn,
@@ -1057,6 +1059,59 @@ describe('a table whose JSON column declares a property index', () => {
           .paginate({ start: 0, end: 3 })
       );
       expect(pagesOf(inOrder)).toEqual([4, 3, 2]);
+    });
+
+    test('the pager by a property: windows of two neither skip nor repeat a row among rows of one value, go on into the rows with no value, and end; by an included column behind a value of the property, the same', async () => {
+      await standing(letter, 'pages', 'number');
+      const filedOn = (day: number) => moment.utc(`2026-12-${day}T00:00:00Z`);
+      // Three letters of three pages, filed on three days: among them the index's own order is the day filed, the latest first.
+      for (const [pages, day] of [
+        [3, 10],
+        [3, 12],
+        [3, 11],
+        [2, 15],
+        [null, 17],
+        [null, 19],
+        [1, 21],
+      ] as [number | null, number][]) {
+        await db.insert(entries, { form: letter, filedAt: filedOn(day), fields: pages === null ? {} : { pages } });
+      }
+      const byPages = [{ field: 'fields' as const, property: 'pages', desc: true }];
+      const whole: Entry[] = await db.query(entries, letters().sort(byPages).paginate({ start: 0, end: 20 }));
+      expect(whole.map((row) => [row.fields?.pages ?? null, moment(row.filedAt).utc().date()])).toEqual([
+        [3, 12],
+        [3, 11],
+        [3, 10],
+        [2, 15],
+        [1, 21],
+        [null, 19],
+        [null, 17],
+      ]);
+
+      const pager = new CursorWindowPager<Entry>(entries, letters, byPages, { db });
+      const paged: string[] = [];
+      let anchor: CursorAnchor | null = null;
+      for (let windows = 0; windows < 10; windows++) {
+        const window: { rows: Entry[]; nextAnchor: CursorAnchor | null } = await pager.loadWindow(anchor, 2);
+        paged.push(...window.rows.map((row) => row.id));
+        anchor = window.nextAnchor;
+        if (anchor === null) {
+          break;
+        }
+      }
+      expect(paged).toEqual(whole.map((row) => row.id));
+
+      // By the day filed, behind a value of the property: the pager's own way on from an anchor, on the index rows' copies.
+      const ofThreePages = new CursorWindowPager<Entry>(
+        entries,
+        () => letters().condition({ field: 'fields', property: 'pages', operator: '=', value: 3 }),
+        [{ field: 'filedAt', desc: true }],
+        { db }
+      );
+      const first = await ofThreePages.loadWindow(null, 2);
+      const second = await ofThreePages.loadWindow(first.nextAnchor, 2);
+      expect([...first.rows, ...second.rows].map((row) => moment(row.filedAt).utc().date())).toEqual([12, 11, 10]);
+      expect(second.nextAnchor).toBeNull();
     });
   });
 

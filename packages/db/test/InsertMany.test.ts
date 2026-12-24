@@ -1,5 +1,6 @@
 import { SourceRepository } from '@proteinjs/reflection';
 import { Condition, QueryBuilder, Statement } from '@proteinjs/db-query';
+import { CursorWindowPager } from '../src/CursorWindowPager';
 import { Db, DbDriver, DbDriverDmlStatementConfig, DbDriverQueryStatementConfig } from '../src/Db';
 import {
   PropertyIndexNotStandingError,
@@ -1385,5 +1386,66 @@ describe('a read by a property, by what is sent', () => {
     expect(inATransaction.tablesRead()).toEqual(fourTables);
     expect(inATransaction.handed).toEqual(fourTables.map(() => ({ id: 'transaction-1' })));
     expect(inATransaction.opened).toBe(0);
+  });
+
+  test('a later window of the pager by a property: the index table’s statement goes on past the place the window before ended at, a smaller value or the same value and a later row; and a group of OR on columns the index rows hold stands on the statement itself, on their copies', async () => {
+    const ledgerRow = (id: string, pages: number) => ({
+      id,
+      form: 'letter',
+      keeper: 'ada',
+      facts: JSON.stringify({ pages }),
+    });
+    const driver = new ScriptedReads();
+    driver.answers = [
+      [registered('standing')],
+      [indexRowOf('row-9', 9), indexRowOf('row-7', 7)],
+      [ledgerRow('row-9', 9), ledgerRow('row-7', 7)],
+      [registered('standing')],
+      [indexRowOf('row-5', 5)],
+      [ledgerRow('row-5', 5)],
+    ];
+
+    const [first, second] = await asACaller(driver, async (db) => {
+      const pager = new CursorWindowPager<any>(
+        ledgerTable,
+        () => new QueryBuilder<any>(ledgerTable.name).condition({ field: 'form', operator: '=', value: 'letter' }),
+        [{ field: 'facts', property: 'pages', desc: true }],
+        { db }
+      );
+      const firstWindow = await pager.loadWindow(null, 2);
+      return [firstWindow, await pager.loadWindow(firstWindow.nextAnchor, 2)];
+    });
+
+    expect(first.rows.map((row) => row.id)).toEqual(['row-9', 'row-7']);
+    expect(first.nextAnchor).toEqual({ values: [7, 'row-7'] });
+    expect(second.rows.map((row) => row.id)).toEqual(['row-5']);
+    expect(second.nextAnchor).toBeNull();
+    const [, firstIndexRows, , , laterIndexRows] = driver.read;
+    expect(firstIndexRows).not.toMatch(/`row_id` > @/);
+    expect(laterIndexRows).toMatch(/`number_value` < @\w+/);
+    expect(laterIndexRows).toMatch(/`number_value` = @\w+ AND .*`row_id` > @\w+/);
+    expect(driver.bound[4]).toEqual(expect.arrayContaining([7, 'row-7']));
+
+    const grouped = new ScriptedReads();
+    grouped.answers = [[registered('standing')]];
+    await asACaller(grouped, (db) =>
+      db.query(
+        ledgerTable,
+        lettersByPages()
+          .or([
+            { field: 'id', operator: '>', value: 'row-3' },
+            {
+              operator: 'AND',
+              children: [
+                { field: 'id', operator: '=', value: 'row-3' },
+                { field: 'keeper', operator: '=', value: 'ada' },
+              ],
+            },
+          ])
+          .paginate({ start: 0, end: 2 })
+      )
+    );
+    expect(grouped.read[1]).toMatch(/\(`row_id` > @\w+ OR \(`row_id` = @\w+ AND `keeper` = @\w+\)\)/);
+    expect(grouped.read[1]).not.toMatch(/\(SELECT/);
   });
 });
