@@ -836,7 +836,9 @@ describe('a read by a property, by what is sent', () => {
         useNamedParams: true,
         prefixTablesWithDb: false,
         getDriverColumnType: () => 'STRING(MAX)',
-        handleCaseSensitivity: (_tableName, columnName) => columnName,
+        // As the first driver sets case aside: the column is lowered where a condition asks for that.
+        handleCaseSensitivity: (_tableName, columnName, caseSensitive) =>
+          caseSensitive ? columnName : `LOWER(${columnName})`,
         throughIndexExpression: (indexName) => `@{FORCE_INDEX=${indexName}}`,
       });
       this.read.push(sql);
@@ -1030,6 +1032,62 @@ describe('a read by a property, by what is sent', () => {
       /a text that contains is not/,
       1,
     ],
+    [
+      'a second property nobody added',
+      () =>
+        lettersByPages()
+          .condition({ field: 'facts', property: 'title', operator: '=', value: 'a title' })
+          .paginate({ start: 0, end: 2 }),
+      [[registered('standing')]],
+      /the property 'title' is not indexed for the kind 'letter'/,
+      1,
+    ],
+    [
+      'a group of OR as its only narrowing by a property',
+      () =>
+        new QueryBuilder<Ledger>(ledgerTable.name)
+          .condition({ field: 'form', operator: '=', value: 'letter' })
+          .or([
+            { field: 'facts', property: 'pages', operator: '=', value: 1 },
+            { field: 'facts', property: 'pages', operator: '=', value: 2 },
+          ])
+          .paginate({ start: 0, end: 2 }),
+      [],
+      /a group of OR is its only narrowing by a property/,
+      0,
+    ],
+    [
+      'a branch of an OR that is itself a group',
+      () =>
+        lettersByPages()
+          .or([
+            {
+              operator: 'AND',
+              children: [
+                { field: 'facts', property: 'pages', operator: '>', value: 1 },
+                { field: 'facts', property: 'pages', operator: '<', value: 5 },
+              ],
+            },
+            { field: 'facts', property: 'pages', operator: '=', value: 9 },
+          ])
+          .paginate({ start: 0, end: 2 }),
+      [],
+      /a branch of an OR that is itself a group/,
+      0,
+    ],
+    [
+      'an OR between a property and a column of the row',
+      () =>
+        lettersByPages()
+          .or([
+            { field: 'facts', property: 'pages', operator: '=', value: 1 },
+            { field: 'keeper', operator: '=', value: 'ada' },
+          ])
+          .paginate({ start: 0, end: 2 }),
+      [],
+      /an OR between a property and 'keeper', a column of the row/,
+      0,
+    ],
   ])(
     'refused by name before any statement of the index table: %s',
     async (_name, builder, answers, reason, statementsSent) => {
@@ -1112,6 +1170,53 @@ describe('a read by a property, by what is sent', () => {
     expect(oneAnswered.read[2]).not.toMatch(/`cabinet` IN|\(SELECT/);
     expect(oneAnswered.bound[2]).toContain('c-2');
     expect(oneAnswered.bound[2]).not.toContain('c-1');
+  });
+
+  test('a second property and a group of OR are tests inside the index table’s one statement: it names its own index and, in each query inside it, the index by the row; each query inside holds the cabinets the rule’s query answered, as values; every property named is read from the properties table in one statement; and the index table’s text is compared folded, on the column as it is stored', async () => {
+    const driver = new ScriptedReads();
+    const alsoRegistered = (id: string, property: string, type: string) => ({
+      ...registered('standing'),
+      id,
+      property,
+      property_type: type,
+    });
+    driver.answers = [
+      [
+        registered('standing'),
+        alsoRegistered('property-2', 'title', 'text'),
+        alsoRegistered('property-3', 'due', 'time'),
+      ],
+      [{ cabinet_id: 'c-1' }, { cabinet_id: 'c-3' }],
+    ];
+
+    await asACaller(driver, (db) =>
+      db.query(
+        folderTable,
+        foldersByPages(['c-1', 'c-2', 'c-3'])
+          .condition({ field: 'facts', property: 'title', operator: '=', value: 'A Title' })
+          .or([
+            { field: 'facts', property: 'title', operator: 'LIKE', value: 'B%' },
+            { field: 'facts', property: 'due', operator: '>=', value: '2026-12-10' },
+          ])
+      )
+    );
+
+    expect(driver.tablesRead()).toEqual([FOLDER_PROPERTIES, cabinetReaderTable.name, FOLDER_INDEX]);
+    expect(driver.bound[0]).toContainEqual(['pages', 'title', 'due']);
+    const indexRows = driver.read[2];
+    expect(indexRows).toContain(`FROM \`${FOLDER_INDEX}\`@{FORCE_INDEX=${FOLDER_INDEX}_down}`);
+    // two queries inside, each through the index by the row: the second property's, and the group's with its OR
+    const inside = indexRows.split(`(SELECT \`row_id\` FROM \`${FOLDER_INDEX}\`@{FORCE_INDEX=${FOLDER_INDEX}_row}`);
+    expect(inside).toHaveLength(3);
+    expect(inside[1]).not.toMatch(/ OR /);
+    expect(inside[2]).toMatch(/\(`property` = @\w+ AND .+\) OR \(`property` = @\w+ AND .+\)/);
+    // the cabinets answered lead the statement and each query inside it, as values; the read's own list is nowhere
+    const answered = JSON.stringify(['c-1', 'c-3']);
+    expect(driver.bound[2].filter((value) => JSON.stringify(value) === answered)).toHaveLength(3);
+    expect(driver.bound[2]).not.toContainEqual(['c-1', 'c-2', 'c-3']);
+    // a text is compared folded, and the column is not lowered for it
+    expect(driver.bound[2]).toEqual(expect.arrayContaining(['a title', 'b', 'c']));
+    expect(indexRows).not.toMatch(/LOWER\(/);
   });
 
   test('none of the cabinets a read names is answered: a condition that matches nothing stands on the index builder where the rule’s stood, and nothing is sent to the index table; a read that names an empty list of cabinets sends nothing at all', async () => {

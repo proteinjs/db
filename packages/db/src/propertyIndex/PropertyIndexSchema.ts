@@ -74,6 +74,12 @@ export type PropertyIndexShape = {
    * is declared where the leading column of `scoping` is no reference (see `shapeFor`).
    */
   readIndexes: { down: string; up?: string };
+  /**
+   * The name of the index table's index by the row's id: the keeper reads a row's index rows
+   * through it, and a query inside a read by a property (a test of a second property, by the row)
+   * names it.
+   */
+  rowIndex: string;
 };
 
 /** A `ColumnOptions.propertyIndex` declaration the library refuses, at table load and at every use after. */
@@ -345,8 +351,9 @@ export class PropertyIndexSchema {
     const readIndexes: PropertyIndexShape['readIndexes'] = leadIsAReference
       ? { down: `${indexTableName}_down` }
       : { down: `${indexTableName}_down`, up: `${indexTableName}_up` };
+    const rowIndex = `${indexTableName}_row`;
     const indexTableIndexes: any[] = [
-      { columns: ['rowId'], name: `${indexTableName}_row` },
+      { columns: ['rowId'], name: rowIndex },
       {
         columns: readKey,
         name: readIndexes.down,
@@ -374,6 +381,7 @@ export class PropertyIndexSchema {
       scoping,
       included: copies.map(({ base, copy, desc }) => ({ base, copy, desc })),
       readIndexes,
+      rowIndex,
     };
   }
 

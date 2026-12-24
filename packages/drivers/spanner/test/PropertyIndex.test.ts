@@ -846,11 +846,13 @@ describe('a table whose JSON column declares a property index', () => {
       expect(pagesOf(rows)).toEqual([4, 1]);
     });
 
-    test('each comparison on a property answers the rows the same test answers over the same rows in memory: a number, a text without regard to case, a time', async () => {
+    /** Seven of Ada's letters, with a number, a text and a time indexed: some hold all three, some one, one none. */
+    const sevenLetters = async (): Promise<Entry[]> => {
       await standing(letter, 'pages', 'number');
       await standing(letter, 'title', 'text');
       await standing(letter, 'due', 'time');
-      const written: Entry['fields'][] = [
+      const rows: Entry[] = [];
+      for (const fields of [
         { pages: 1, title: 'Alpha', due: '2026-12-01' },
         { pages: 2, title: 'alto', due: '2026-12-10' },
         { pages: 3, title: 'BETA', due: '2026-12-20T07:10:00Z' },
@@ -858,15 +860,19 @@ describe('a table whose JSON column declares a property index', () => {
         { title: 'Gamma' },
         { pages: 6 },
         {},
-      ];
-      const rows: Entry[] = [];
-      for (const fields of written) {
+      ]) {
         rows.push(await db.insert(entries, { form: letter, fields }));
       }
-      const has = (value: unknown) => value !== undefined && value !== null;
-      const text = (fields: any) => (has(fields.title) ? String(fields.title).toLowerCase() : undefined);
-      const time = (fields: any) => (has(fields.due) ? new Date(fields.due).getTime() : undefined);
-      const on = (day: string) => new Date(day).getTime();
+      return rows;
+    };
+    // The same tests in memory, over a row's fields: a text without regard to case, a time by its instant.
+    const has = (value: unknown) => value !== undefined && value !== null;
+    const text = (fields: any) => (has(fields.title) ? String(fields.title).toLowerCase() : undefined);
+    const time = (fields: any) => (has(fields.due) ? new Date(fields.due).getTime() : undefined);
+    const on = (day: string) => new Date(day).getTime();
+
+    test('each comparison on a property answers the rows the same test answers over the same rows in memory: a number, a text without regard to case, a time', async () => {
+      const rows = await sevenLetters();
       const comparisons: [property: string, operator: string, value: unknown, holds: (fields: any) => boolean][] = [
         ['pages', '=', 2, (fields) => fields.pages === 2],
         ['pages', '<>', 2, (fields) => has(fields.pages) && fields.pages !== 2],
@@ -918,6 +924,89 @@ describe('a table whose JSON column declares a property index', () => {
           expected.sort(),
         ]);
       }
+    });
+
+    test('several properties at once, and a group of OR beside the property a read walks, answer the rows the same tests answer over the same rows in memory, in the walked property’s order', async () => {
+      const rows = await sevenLetters();
+      const title = (fields: any) => String(text(fields));
+      const due = (fields: any) => Number(time(fields));
+      const of = (property: string, operator: string, value?: unknown): any =>
+        value === undefined ? { field: 'fields', property, operator } : { field: 'fields', property, operator, value };
+      const byPages = (qb: QueryBuilder<Entry>) => qb.sort([{ field: 'fields', property: 'pages', desc: true }]);
+      const reads: [
+        what: string,
+        ask: (qb: QueryBuilder<Entry>) => QueryBuilder<Entry>,
+        holds: (fields: any) => boolean,
+      ][] = [
+        [
+          'two properties',
+          (qb) => qb.condition(of('pages', '>=', 2)).condition(of('title', 'LIKE', 'b%')),
+          (fields) => has(fields.pages) && fields.pages >= 2 && has(fields.title) && title(fields).indexOf('b') === 0,
+        ],
+        [
+          'three properties',
+          (qb) =>
+            qb
+              .condition(of('pages', '<=', 4))
+              .condition(of('title', '>', 'a'))
+              .condition(of('due', '>=', '2026-12-10')),
+          (fields) =>
+            has(fields.pages) &&
+            fields.pages <= 4 &&
+            has(fields.title) &&
+            title(fields) > 'a' &&
+            has(fields.due) &&
+            due(fields) >= on('2026-12-10'),
+        ],
+        [
+          'two conditions on a second property',
+          (qb) =>
+            byPages(qb)
+              .condition(of('title', '>=', 'ALTO'))
+              .condition(of('title', '<', 'c')),
+          (fields) => has(fields.title) && title(fields) >= 'alto' && title(fields) < 'c',
+        ],
+        [
+          'a second property with no value',
+          (qb) => qb.condition(of('pages', '>=', 1)).condition(of('title', 'IS NULL')),
+          (fields) => has(fields.pages) && fields.pages >= 1 && !has(fields.title),
+        ],
+        [
+          'a group of OR beside a sort',
+          (qb) => byPages(qb).or([of('title', '=', 'ALPHA'), of('due', '>=', '2027-01-01')]),
+          (fields) => text(fields) === 'alpha' || (has(fields.due) && due(fields) >= on('2027-01-01')),
+        ],
+        [
+          'a group of OR that names the walked property too',
+          (qb) => qb.condition(of('pages', 'IS NOT NULL')).or([of('title', '=', 'gamma'), of('pages', '=', 6)]),
+          (fields) => has(fields.pages) && (text(fields) === 'gamma' || fields.pages === 6),
+        ],
+        [
+          'a group of AND under the root',
+          (qb) => qb.and([of('pages', '>', 1), of('title', 'IS NOT NULL')]),
+          (fields) => has(fields.pages) && fields.pages > 1 && has(fields.title),
+        ],
+        [
+          'a group of OR on one text, both ways of writing its letters',
+          (qb) => byPages(qb).or([of('title', '=', 'BETA MAX'), of('title', 'LIKE', 'AL%')]),
+          (fields) => text(fields) === 'beta max' || (has(fields.title) && title(fields).indexOf('al') === 0),
+        ],
+      ];
+
+      for (const [what, ask, holds] of reads) {
+        const answered: Entry[] = await db.query(entries, ask(letters()).paginate({ start: 0, end: 20 }));
+        const expected = rows.filter((row) => holds(row.fields)).map((row) => row.id);
+        expect([what, answered.map((row) => row.id).sort()]).toEqual([what, expected.sort()]);
+        expect([what, expected.length > 0]).toEqual([what, true]);
+      }
+
+      const inOrder: Entry[] = await db.query(
+        entries,
+        byPages(letters())
+          .or([of('title', '=', 'ALPHA'), of('due', '>=', '2026-12-10')])
+          .paginate({ start: 0, end: 3 })
+      );
+      expect(pagesOf(inOrder)).toEqual([4, 3, 2]);
     });
   });
 

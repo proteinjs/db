@@ -85,17 +85,23 @@ type Plan = {
   window: number;
   /** The property whose range the read walks. */
   property: string;
-  /** The caller's conditions on that property. */
+  /** The caller's conditions on that property, under the root's AND. */
   drivingConditions: any[];
+  /** The caller's conditions under the root's AND on each other property: each property is tested by the row. */
+  others: { property: string; conditions: any[] }[];
+  /** The caller's groups of OR under the root's AND, each branch one condition on a property: each group is tested by the row. */
+  alternatives: any[][];
   /** The caller's conditions on columns of the row that the index rows hold, by the index table's property. */
   copied: { field: string; operator: string; value: unknown; empty: boolean; caseSensitive: boolean }[];
+  /** Whether a condition under the root's AND is a list that is empty: the read then answers no rows. */
+  matchesNothing: boolean;
   order: OrderPart[];
   /** The name of the read index the statement names. */
   index: string;
 };
 
-/** The property whose range a read walks, with the type it is registered with. */
-type Driving = { property: string; type: PropertyIndexType };
+/** A property a read names, with the type it is registered with. */
+type TypedProperty = { property: string; type: PropertyIndexType };
 
 /** What the index table's own rule left on the index builder, read by a look at its parts before and after. */
 type Ruled = {
@@ -123,6 +129,13 @@ type Ruled = {
  *    the read index it names. It holds the rule's values and never a query that a rule added;
  * 4. the rows of those ids through the caller's own read of the table, so the table's auth block,
  *    every column's query and the caller's read options stand on every row answered.
+ *
+ * ONE PROPERTY'S RANGE IS WALKED, AND EVERY OTHER IS TESTED BY THE ROW. The property the read
+ * walks is the one its sort names; else the first condition under the root's AND that is an
+ * equals; else the first condition there. A condition on another property, and a group of OR
+ * whose branches are each one condition on a property, is a test inside the index table's
+ * statement: the row's id is among those a query of the index table answers, read through its
+ * index by the row. A group of AND under the root is taken as its parts.
  *
  * The rows come back in the index rows' order. Where the caller's read answers fewer rows than ids
  * were read and the window of index rows was full, the next window of index rows is read from the
@@ -161,7 +174,7 @@ export class PropertyIndexRead {
   async rows<T>(table: Table<any>, qb: QueryBuilder<any>, options?: any, oneRow = false): Promise<T[]> {
     const plan = this.planned(table, qb, oneRow);
     // A list of the caller's that is empty answers no rows: nothing is run and nothing is sent.
-    if (this.matchesNothing(qb)) {
+    if (plan.matchesNothing) {
       return [];
     }
 
@@ -171,10 +184,32 @@ export class PropertyIndexRead {
       return [];
     }
 
-    const type = await this.registeredType(plan);
-    this.addDriving(plan, { property: plan.property, type }, indexQb);
+    // Every property the read names, each as an index row of it holds what the caller asks: the
+    // property the read walks on the statement itself, each other one and each group of OR as a
+    // test by the row. A refusal that needs a property's type is thrown here, before the rule's
+    // query is asked.
+    const types = await this.registeredTypes(plan);
+    const typed = (property: string): TypedProperty => ({ property, type: types[property] });
+    const ofProperty = (property: string, conditions: any[]) => [
+      { field: 'property', operator: '=', value: property },
+      ...this.onAnIndexRow(plan, typed(property), conditions),
+    ];
+    this.onAnIndexRow(plan, typed(plan.property), plan.drivingConditions).forEach((part) => this.add(indexQb, part));
+    const byTheRow: any[][] = [
+      ...plan.others.map((other) => ofProperty(other.property, other.conditions)),
+      ...plan.alternatives.map((branches) => [
+        {
+          operator: 'OR',
+          children: branches.map((branch) => ({ operator: 'AND', children: ofProperty(branch.property, [branch]) })),
+        },
+      ]),
+    ];
     if (!(await this.askedFirst(plan, indexQb, rule))) {
       return [];
+    }
+    // After the rule's query is answered: a test by the row carries the values that then lead the statement.
+    for (const test of byTheRow) {
+      indexQb.condition({ field: 'rowId', operator: 'IN', value: this.testedByTheRow(plan, indexQb, test) });
     }
 
     const answered: T[] = [];
@@ -218,9 +253,25 @@ export class PropertyIndexRead {
 
   /** What `qb` asks, read off its parts; every refusal by name that reads them alone is thrown here, and nothing is sent. */
   private planned(table: Table<any>, qb: QueryBuilder<any>, oneRow: boolean): Plan {
-    const parts: any[] = (qb.graph.successors(qb.rootId) || []).map((id: string) => qb.graph.node(id));
+    // The parts under the root's AND: a group of AND is taken as its parts, at any depth; a group
+    // of OR stays one part, with its branches.
+    const parts: any[] = [];
+    const taken = (id: string): void => {
+      const node: any = qb.graph.node(id);
+      const children: string[] = qb.graph.successors(id) || [];
+      if (node.type === 'LOGICAL' && node.operator === 'AND') {
+        children.forEach(taken);
+      } else if (node.type === 'LOGICAL') {
+        parts.push({ type: 'LOGICAL', branches: children.map((childId) => qb.graph.node(childId)) });
+      } else {
+        parts.push(node);
+      }
+    };
+    (qb.graph.successors(qb.rootId) || []).forEach(taken);
+    const alternatives: any[][] = parts.filter((part) => part.type === 'LOGICAL').map((part) => part.branches);
     const propertyParts = [
       ...parts.filter((part) => part.type === 'CONDITION' && part.property !== undefined),
+      ...alternatives.reduce((all, branches) => all.concat(branches), []).filter((branch) => branch.property),
       ...parts
         .filter((part) => part.type === 'SORT' && part.criteria?.property !== undefined)
         .map((part) => part.criteria),
@@ -237,13 +288,22 @@ export class PropertyIndexRead {
     }
 
     const shape = this.schema.shapeOf(table, column);
-    const served = `a read by a property gives the kind as an equals, conditions and one sort on properties of '${column}' and on the columns its index rows hold, and a window that starts at its first row`;
+    const served = `a read by a property gives the kind as an equals, conditions and one sort on properties of '${column}' and on the columns its index rows hold, groups of OR of conditions on its properties, and a window that starts at its first row`;
     for (const part of parts) {
-      if (part.type === 'LOGICAL') {
-        refuse(`a group of conditions is not served; ${served}`);
-      }
       if (['SELECT', 'AGGREGATE', 'GROUP_BY', 'TIME_BUCKET', 'THROUGH_INDEX'].includes(part.type)) {
         refuse(`a select, an aggregate, a group-by, a time bucket or a named index is not served; ${served}`);
+      }
+    }
+    for (const branch of alternatives.reduce((all, branches) => all.concat(branches), [])) {
+      if (branch.type !== 'CONDITION') {
+        refuse(
+          `a branch of an OR that is itself a group is not served; each branch of an OR is one condition on a property of '${column}'`
+        );
+      }
+      if (branch.property === undefined) {
+        refuse(
+          `an OR between a property and '${String(branch.field)}', a column of the row, is not served; each branch of an OR is one condition on a property of '${column}'`
+        );
       }
     }
 
@@ -329,15 +389,27 @@ export class PropertyIndexRead {
       refuse(`a sort by '${String(sort.field)}', a column its index rows do not hold in their order; ${holds}`);
     }
 
-    // The driving property: the one the sort names; else the first condition that is an equals; else the first condition.
+    // The property whose range the read walks, by a rule and never by a guess at counts: the one
+    // the sort names; else the first condition under the root's AND that is an equals; else the
+    // first condition there. Each other property is tested by the row.
     const conditions = parts.filter((part) => part.type === 'CONDITION' && part.property !== undefined);
+    if (!(sort && sort.property !== undefined) && conditions.length === 0) {
+      refuse(
+        `a group of OR is its only narrowing by a property; a read by a property walks the range of one property, which its sort or a condition under its root's AND names, and tests a group of OR beside it`
+      );
+    }
     const drivingName: string =
       sort && sort.property !== undefined
         ? sort.property
         : (conditions.filter((condition) => condition.operator === '=')[0] ?? conditions[0]).property;
-    const others = conditions.filter((condition) => condition.property !== drivingName);
-    if (others.length > 0) {
-      refuse(`conditions on more than one property ('${drivingName}' and '${others[0].property}') are not served`);
+    const others: Plan['others'] = [];
+    for (const condition of conditions.filter((candidate) => candidate.property !== drivingName)) {
+      const standing = others.filter((other) => other.property === condition.property)[0];
+      if (standing) {
+        standing.conditions.push(condition);
+      } else {
+        others.push({ property: condition.property, conditions: [condition] });
+      }
     }
 
     const valueDesc = sort && sort.property !== undefined ? !!sort.desc : true;
@@ -364,8 +436,11 @@ export class PropertyIndexRead {
       kind,
       window,
       property: drivingName,
-      drivingConditions: conditions,
+      drivingConditions: conditions.filter((condition) => condition.property === drivingName),
+      others,
+      alternatives,
       copied,
+      matchesNothing: parts.some((part) => part.type === 'CONDITION' && part.empty === true),
       order,
       index: valueDesc ? shape.readIndexes.down : shape.readIndexes.up ?? shape.readIndexes.down,
     };
@@ -374,8 +449,9 @@ export class PropertyIndexRead {
   /**
    * The index table's builder for a plan: the kind, the property, the caller's conditions on the
    * copies, the order, the columns of that order, and the index named. The property's own
-   * conditions join it once its registered type is read ({@link addDriving}); the window is set
-   * by the read, round by round.
+   * conditions join it once its registered type is read ({@link onAnIndexRow}), and so do the
+   * tests of the other properties, by the row ({@link testedByTheRow}); the window is set by the
+   * read, round by round.
    */
   private indexBuilder(plan: Plan): QueryBuilder<any> {
     const indexQb = new QueryBuilder<any>(plan.shape.indexTable.name)
@@ -400,13 +476,17 @@ export class PropertyIndexRead {
   }
 
   /**
-   * The driving property's conditions, on its typed column. A comparison holds for rows that have
-   * a value, and the two typed columns the property does not use stand at their fillers, which
-   * keeps every such condition inside one range of the read index. A read with no condition on the
-   * property walks its whole range, the rows with no value last.
+   * What an index row of one property holds where the caller's conditions on that property hold:
+   * conditions on the index table's own columns, all of which stand together. A comparison holds
+   * for rows that have a value, and the two typed columns the property does not use stand at their
+   * fillers, which keeps every such condition inside one range of the read index. With no
+   * condition, every index row of the property, the rows with no value among them.
+   *
+   * The library's own conditions on the text column are exact: the index rows hold a text folded,
+   * the compared text is folded the same way, and the caller's word on case is never copied on.
    */
-  private addDriving(plan: Plan, driving: Driving, indexQb: QueryBuilder<any>): void {
-    const { property, type } = driving;
+  private onAnIndexRow(plan: Plan, typed: TypedProperty, conditions: any[]): any[] {
+    const { property, type } = typed;
     const column = PropertyIndexRead.VALUE_COLUMNS[type];
     const none = this.values.none();
     const fillers: { [column: string]: unknown } = {
@@ -414,15 +494,15 @@ export class PropertyIndexRead {
       numberValue: none.numberValue,
       timeValue: none.timeValue.toDate(),
     };
-    const pin = (field: string) => indexQb.condition({ field, operator: '=', value: fillers[field] as any });
+    const pin = (field: string) => ({ field, operator: '=', value: fillers[field] });
     const refuse = (reason: string): never => {
       throw new PropertyReadRefusedError(plan.tableName, plan.shape.column, reason);
     };
-    Object.keys(fillers)
+    const parts: any[] = Object.keys(fillers)
       .filter((field) => field !== column)
-      .forEach(pin);
+      .map(pin);
 
-    for (const condition of plan.drivingConditions) {
+    for (const condition of conditions) {
       const operator: string = condition.operator;
       if (type === 'text' && condition.caseSensitive === true) {
         refuse(
@@ -435,17 +515,16 @@ export class PropertyIndexRead {
       const asksAValue =
         operator === 'IS NOT NULL' || ((operator === '<>' || operator === '!=') && noValue(condition.value));
       if (asksNoValue) {
-        indexQb.condition({ field: 'empty', operator: '=', value: true as any });
-        pin(column);
+        parts.push({ field: 'empty', operator: '=', value: true }, pin(column));
         continue;
       }
 
-      indexQb.condition({ field: 'empty', operator: '=', value: false as any });
+      parts.push({ field: 'empty', operator: '=', value: false });
       if (asksAValue) {
         continue;
       }
 
-      const typed = (raw: unknown) => this.compared(driving, raw, refuse);
+      const compared = (raw: unknown) => this.compared(typed, raw, refuse);
       switch (operator) {
         case '=':
         case '<>':
@@ -454,30 +533,32 @@ export class PropertyIndexRead {
         case '>':
         case '<=':
         case '>=':
-          indexQb.condition({ field: column, operator: operator as any, value: typed(condition.value) as any });
+          parts.push({ field: column, operator, value: compared(condition.value) });
           break;
         case 'IN':
         case 'NOT IN':
-          indexQb.condition({
+          parts.push({
             field: column,
-            operator: operator as any,
-            value: (condition.empty ? [] : (condition.value as unknown[]).map(typed)) as any,
+            operator,
+            value: condition.empty ? [] : (condition.value as unknown[]).map(compared),
           });
           break;
         case 'BETWEEN':
           if (!Array.isArray(condition.value) || condition.value.length !== 2) {
             refuse(`BETWEEN on the property '${property}' is given two values`);
           }
-          indexQb.condition({ field: column, operator: 'BETWEEN', value: condition.value.map(typed) as any });
+          parts.push({ field: column, operator: 'BETWEEN', value: condition.value.map(compared) });
           break;
         case 'LIKE':
         case 'NOT LIKE':
-          this.addStartsWith(driving, indexQb, column, operator === 'NOT LIKE', condition.value, refuse);
+          parts.push(...this.startingWith(typed, column, operator === 'NOT LIKE', condition.value, refuse));
           break;
         default:
           refuse(`'${operator}' on the property '${property}' is not served`);
       }
     }
+
+    return parts;
   }
 
   /**
@@ -485,16 +566,15 @@ export class PropertyIndexRead {
    * its end is "starts with", written as a range of the folded text; one with no wildcard is an
    * equals; a wildcard a backslash escapes is a letter. Any other wildcard is refused by name.
    */
-  private addStartsWith(
-    driving: Driving,
-    indexQb: QueryBuilder<any>,
+  private startingWith(
+    typed: TypedProperty,
     column: string,
     negated: boolean,
     pattern: unknown,
     refuse: (reason: string) => never
-  ): void {
-    if (driving.type !== 'text' || typeof pattern !== 'string') {
-      refuse(`LIKE on the property '${driving.property}' compares a text property with a text`);
+  ): any[] {
+    if (typed.type !== 'text' || typeof pattern !== 'string') {
+      refuse(`LIKE on the property '${typed.property}' compares a text property with a text`);
     }
 
     let letters = '';
@@ -508,24 +588,20 @@ export class PropertyIndexRead {
         startsWith = true;
       } else if (character === '%' || character === '_') {
         refuse(
-          `LIKE '${text}' on the property '${driving.property}': a text that starts with given letters is served (one '%', at the end); a text that contains is not`
+          `LIKE '${text}' on the property '${typed.property}': a text that starts with given letters is served (one '%', at the end); a text that contains is not`
         );
       } else {
         letters += character;
       }
     }
 
-    const from = this.compared(driving, letters, refuse) as string;
+    const from = this.compared(typed, letters, refuse) as string;
     if (!startsWith) {
-      indexQb.condition({ field: column, operator: negated ? '<>' : '=', value: from as any });
-      return;
+      return [{ field: column, operator: negated ? '<>' : '=', value: from }];
     }
     if (from === '') {
       // Every text starts with no letters: the rows that have a value, which the flag already says.
-      if (negated) {
-        indexQb.condition({ field: column, operator: 'IN', value: [] as any });
-      }
-      return;
+      return negated ? [{ field: column, operator: 'IN', value: [] }] : [];
     }
 
     // The first text past every text that starts with `from`: its last code point made the next one.
@@ -533,26 +609,21 @@ export class PropertyIndexRead {
     const last = (points.pop() as string).codePointAt(0) as number;
     const next = last + 1 === 0xd800 ? 0xe000 : last + 1;
     const to = next > 0x10ffff ? undefined : points.join('') + String.fromCodePoint(next);
+    const before = { field: column, operator: '<', value: from };
+    const fromOn = { field: column, operator: '>=', value: from };
     if (negated) {
-      indexQb.or([
-        { field: column, operator: '<', value: from },
-        ...(to === undefined ? [] : [{ field: column, operator: '>=' as const, value: to }]),
-      ] as any);
-      return;
+      return [{ operator: 'OR', children: to === undefined ? [before] : [before, { ...fromOn, value: to }] }];
     }
-    indexQb.condition({ field: column, operator: '>=', value: from as any });
-    if (to !== undefined) {
-      indexQb.condition({ field: column, operator: '<', value: to as any });
-    }
+    return to === undefined ? [fromOn] : [fromOn, { field: column, operator: '<', value: to }];
   }
 
   /**
-   * A value a caller compares the driving property with, as the index row's typed column holds it,
-   * by the one reading the keeper writes by. A text is folded; one that folds to the column's
-   * width or more is refused, since the column holds a cut text past that.
+   * A value a caller compares a property with, as the index row's typed column holds it, by the
+   * one reading the keeper writes by. A text is folded; one that folds to the column's width or
+   * more is refused, since the column holds a cut text past that.
    */
-  private compared(driving: Driving, raw: unknown, refuse: (reason: string) => never): string | number | Date {
-    const { property, type } = driving;
+  private compared(typed: TypedProperty, raw: unknown, refuse: (reason: string) => never): string | number | Date {
+    const { property, type } = typed;
     if (type === 'text') {
       if (typeof raw !== 'string') {
         return refuse(`the text property '${property}' is compared with a text`);
@@ -723,24 +794,78 @@ export class PropertyIndexRead {
     return !this.matchesNothing(indexQb);
   }
 
-  /** The type the plan's property is registered with for its kind; refused by a typed error where it is not, or does not stand. */
-  private async registeredType(plan: Plan): Promise<PropertyIndexType> {
-    const { shape, kind, property } = plan;
+  /**
+   * The type each property the plan names is registered with for its kind, read in one statement;
+   * refused by a typed error for the first one that is not registered, or does not stand.
+   */
+  private async registeredTypes(plan: Plan): Promise<{ [property: string]: PropertyIndexType }> {
+    const { shape, kind } = plan;
+    const named: string[] = [];
+    for (const property of [
+      plan.property,
+      ...plan.others.map((other) => other.property),
+      ...plan.alternatives.reduce((all, branches) => all.concat(branches), []).map((branch) => branch.property),
+    ]) {
+      if (!named.includes(property)) {
+        named.push(property);
+      }
+    }
     const registered: IndexedProperty[] = await this.runtime.systemRows(
       shape.propertiesTable,
       new QueryBuilder<IndexedProperty>(shape.propertiesTable.name)
         .condition({ field: 'kind', operator: '=', value: kind })
-        .condition({ field: 'property', operator: 'IN', value: [property] as any })
+        .condition({ field: 'property', operator: 'IN', value: named as any })
     );
-    const found = registered.filter((candidate) => candidate.property === property)[0];
-    if (!found || found.state === 'removing') {
-      throw new PropertyNotIndexedError(plan.tableName, shape.column, kind, property);
-    }
-    if (found.state !== 'standing') {
-      throw new PropertyIndexNotStandingError(plan.tableName, shape.column, kind, property);
+    const types: { [property: string]: PropertyIndexType } = {};
+    for (const property of named) {
+      const found = registered.filter((candidate) => candidate.property === property)[0];
+      if (!found || found.state === 'removing') {
+        throw new PropertyNotIndexedError(plan.tableName, shape.column, kind, property);
+      }
+      if (found.state !== 'standing') {
+        throw new PropertyIndexNotStandingError(plan.tableName, shape.column, kind, property);
+      }
+      types[property] = found.propertyType;
     }
 
-    return found.propertyType;
+    return types;
+  }
+
+  /**
+   * A test of a property by the row, as a query of the index table that answers the ids of the
+   * rows that pass it: the statement keeps an index row where its row's id is among them. It is
+   * read through the index by the row, and it carries, itself, the values that lead the statement
+   * (after the rule's query is answered, never a query) and the kind.
+   *
+   * @param test what an index row of the tested property holds: conditions that stand together
+   */
+  private testedByTheRow(plan: Plan, indexQb: QueryBuilder<any>, test: any[]): QueryBuilder<any> {
+    const inner = new QueryBuilder<any>(plan.shape.indexTable.name).select({ fields: ['rowId'] });
+    if (plan.shape.scoping.length > 0) {
+      const lead = plan.shape.scoping[0].derived;
+      for (const id of indexQb.graph.successors(indexQb.rootId) || []) {
+        const node: any = indexQb.graph.node(id);
+        if (node.type === 'CONDITION' && String(node.field) === lead) {
+          inner.condition(
+            { field: lead, operator: node.operator, value: node.value },
+            undefined,
+            node.caseSensitive !== false
+          );
+        }
+      }
+    }
+    inner.condition({ field: 'kind', operator: '=', value: plan.kind });
+    test.forEach((part) => this.add(inner, part));
+    return inner.throughIndex(plan.shape.rowIndex);
+  }
+
+  /** Adds a condition, or a group of them, under a builder's root; the library's own conditions are exact. */
+  private add(qb: QueryBuilder<any>, part: any): void {
+    if (part.children) {
+      qb.logicalGroup(part.operator, part.children);
+    } else {
+      qb.condition(part);
+    }
   }
 
   /**
