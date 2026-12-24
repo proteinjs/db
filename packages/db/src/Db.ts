@@ -939,10 +939,12 @@ export class Db<R extends Record = Record> implements DbService<R> {
   /**
    * A read of rows by a property of a column's JSON value (`ColumnOptions.propertyIndex`,
    * `PropertyIndexRead`): which rows and in what order are read from the column's index table, as
-   * the system and under that table's own rule, which is run as this Db's caller; the rows
-   * themselves are then read by their ids through this Db's own {@link query}, so the table's auth
-   * block, its column queries and the caller's read options stand on every row answered. The
-   * table's column queries are not added to the caller's builder: its parts are read before them.
+   * the system and under that table's own rule, which is run as this Db's caller (a query that
+   * rule adds is asked first and alone, as the system, and what it answers stands in its place as
+   * values); the rows themselves are then read by their ids through this Db's own {@link query},
+   * so the table's auth block, its column queries and the caller's read options stand on every
+   * row answered. The table's column queries are not added to the caller's builder: its parts are
+   * read before them.
    */
   private async queryByAProperty<T extends R>(
     table: Table<T>,
@@ -958,7 +960,9 @@ export class Db<R extends Record = Record> implements DbService<R> {
     return await new PropertyIndexRead({
       rows: (ofTable, ofQb, readOptions) => this.query(ofTable as Table<any>, ofQb as any, readOptions),
       systemRows: (derivedTable, derivedQb) => this.newSystemDb().query(derivedTable, derivedQb as any),
+      systemRawRows: (ofTable, ofQb) => this.newSystemDb().queryAggregates(ofTable as Table<any>, ofQb as any),
       addColumnQueries: (ruledTable, ruledQb) => this.addColumnQueries(ruledTable as Table<any>, ruledQb as any),
+      getTable: (tableName) => this.getTable(tableName),
     }).rows<T>(table, qb, options, oneRow);
   }
 
