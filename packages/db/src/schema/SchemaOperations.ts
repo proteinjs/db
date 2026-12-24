@@ -47,7 +47,7 @@ interface Index {
 }
 
 /** A standing index as a schema reader reads it: its columns in their order, and which of them it stores largest first. */
-export type LiveIndex = { columns: string[]; desc: string[] };
+export type ExistingIndex = { columns: string[]; desc: string[] };
 
 interface ForeignKey {
   table: string; // table that is referenced

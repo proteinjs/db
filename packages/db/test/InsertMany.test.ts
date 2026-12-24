@@ -843,7 +843,7 @@ describe('a read by a property, by what is sent', () => {
         // As the first driver sets case aside: the column is lowered where a condition asks for that.
         handleCaseSensitivity: (_tableName, columnName, caseSensitive) =>
           caseSensitive ? columnName : `LOWER(${columnName})`,
-        throughIndexExpression: (indexName) => `@{FORCE_INDEX=${indexName}}`,
+        forceIndexExpression: (indexName) => `@{FORCE_INDEX=${indexName}}`,
       });
       this.read.push(sql);
       this.bound.push(Object.values(namedParams?.params ?? {}));

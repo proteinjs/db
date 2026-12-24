@@ -408,9 +408,9 @@ export class SpannerDriver implements DbDriver {
       dateTruncExpression: (resolvedColumnName: string, unit: 'day' | 'hour' | 'minute') =>
         `TIMESTAMP_TRUNC(${resolvedColumnName}, ${unit === 'minute' ? 'MINUTE' : unit === 'hour' ? 'HOUR' : 'DAY'}, 'UTC')`,
       paramExpression: this.paramExpression,
-      // GoogleSQL's table hint for the index a read names (QueryBuilder.throughIndex): the read goes
+      // GoogleSQL's table hint for the index a read names (QueryBuilder.forceIndex): the read goes
       // through that index and no other.
-      throughIndexExpression: (indexName: string) => `@{FORCE_INDEX=${indexName}}`,
+      forceIndexExpression: (indexName: string) => `@{FORCE_INDEX=${indexName}}`,
     });
 
     const startTime = process.hrtime.bigint();

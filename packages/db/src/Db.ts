@@ -70,10 +70,10 @@ export type DbDriverQueryStatementConfig = ParameterizationConfig & {
   /** Driver SQL standing in for a bound param's placeholder, by driver type (`StatementConfig.paramExpression`). */
   paramExpression?: (placeholder: string, type: ParamType) => string;
   /**
-   * Driver text for the index a read names (`QueryBuilder.throughIndex`), written after the table's
-   * name (`StatementConfig.throughIndexExpression`). A driver that gives none refuses such a read.
+   * Driver text for the index a read names (`QueryBuilder.forceIndex`), written after the table's
+   * name (`StatementConfig.forceIndexExpression`). A driver that gives none refuses such a read.
    */
-  throughIndexExpression?: (indexName: string) => string;
+  forceIndexExpression?: (indexName: string) => string;
 };
 
 export type DbDriverDmlStatementConfig = ParameterizationConfig & {

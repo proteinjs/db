@@ -435,7 +435,7 @@ export class PropertyIndexRead {
     const shape = this.schema.shapeOf(table, column);
     const served = `a read by a property gives the kind as an equals, conditions and one sort on properties of '${column}' and on the columns its index rows hold, groups of OR of conditions on its properties, and a window that starts at its first row`;
     for (const part of parts) {
-      if (['SELECT', 'AGGREGATE', 'GROUP_BY', 'TIME_BUCKET', 'THROUGH_INDEX'].includes(part.type)) {
+      if (['SELECT', 'AGGREGATE', 'GROUP_BY', 'TIME_BUCKET', 'FORCE_INDEX'].includes(part.type)) {
         refuse(`a select, an aggregate, a group-by, a time bucket or a named index is not served; ${served}`);
       }
     }
@@ -738,7 +738,7 @@ export class PropertyIndexRead {
     return indexQb
       .select({ fields: plan.order.map((part) => part.field) })
       .sort(plan.order.map((part) => ({ field: part.field, desc: part.desc })))
-      .throughIndex(plan.index);
+      .forceIndex(plan.index);
   }
 
   /**
@@ -1132,7 +1132,7 @@ export class PropertyIndexRead {
     }
     inner.condition({ field: 'kind', operator: '=', value: plan.kind });
     test.forEach((part) => this.add(inner, part));
-    return inner.throughIndex(plan.shape.rowIndex);
+    return inner.forceIndex(plan.shape.rowIndex);
   }
 
   /**
@@ -1207,8 +1207,8 @@ export class PropertyIndexRead {
         copy.select({ fields: node.fields });
       } else if (node.type === 'SORT') {
         copy.sort([node.criteria]);
-      } else if (node.type === 'THROUGH_INDEX') {
-        copy.throughIndex(node.name);
+      } else if (node.type === 'FORCE_INDEX') {
+        copy.forceIndex(node.name);
       }
     }
     // The index table's rule was run on the builder this one is made from; it is not run again.
