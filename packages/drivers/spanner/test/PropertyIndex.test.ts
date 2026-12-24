@@ -124,7 +124,15 @@ class PropertyEntryTable extends Table<Entry> {
     form: new StringColumn('form', {}, 36),
     folder: new StringColumn('folder'),
     filedAt: new DateTimeColumn('filed_at'),
-    note: new StringColumn('note'),
+    note: new StringColumn('note', {
+      // A rule of the table's own that its index table does not have: when a case says so, a
+      // caller's read leaves out the rows that carry a note.
+      addToQuery: async (qb: QueryBuilder, runAsSystem: boolean) => {
+        if (!runAsSystem && scene.hideNoted) {
+          qb.condition({ field: 'note', operator: 'IS NULL' });
+        }
+      },
+    }),
     binder: new ReferenceColumn<Binder>('binder', 'db_test_property_binder', false),
     fields: new JsonColumn<Entry['fields']>('fields', {
       propertyIndex: {
@@ -237,6 +245,8 @@ type PropertyIndexScene = {
   keepRows: boolean;
   /** A write of an index row is refused: the keeper's own step fails. */
   refuseIndexRows: boolean;
+  /** The entries table's own read rule leaves the rows that carry a note out of a caller's read. */
+  hideNoted: boolean;
   /** What the watcher on the properties table was told after an update: the row's id and the state written. */
   told: [id: string | undefined, state: string | undefined][];
 };
@@ -358,7 +368,7 @@ const bookShape = new PropertyIndexSchema().shapeOf(books, 'facts');
 const bookIndex = bookShape.indexTable as Table<any>;
 const bookProperties = bookShape.propertiesTable as Table<any>;
 
-const scene: PropertyIndexScene = { keepRows: false, refuseIndexRows: false, told: [] };
+const scene: PropertyIndexScene = { keepRows: false, refuseIndexRows: false, hideNoted: false, told: [] };
 
 /** House-style access to a property index's own steps: a typed cast on the instance, never a public method. */
 type PropertyIndexInternals = {
@@ -469,6 +479,7 @@ describe('a table whose JSON column declares a property index', () => {
   beforeEach(async () => {
     scene.keepRows = false;
     scene.refuseIndexRows = false;
+    scene.hideNoted = false;
     scene.told.length = 0;
     actAs(ada);
     await emptied(entryTables);
@@ -787,6 +798,126 @@ describe('a table whose JSON column declares a property index', () => {
       expect(await states()).toEqual([[letter, 'pages', 'standing']]);
       await expectEachRowItsIndexRow();
       expect(scene.told).toEqual([[property.id, 'standing']]);
+    });
+  });
+
+  describe('a read by a property', () => {
+    /** Ada's letters, a caller's builder with the kind at its root. */
+    const letters = () =>
+      new QueryBuilder<Entry>(entries.name).condition({ field: 'form', operator: '=', value: letter });
+    const pagesOf = (rows: Entry[]) => rows.map((row) => row.fields?.pages ?? null);
+
+    test('ordered by a property: the rows in its order, both ways, those with no value last, cut to the window; and one row through get', async () => {
+      await standing(letter, 'pages', 'number');
+      for (const pages of [3, 1, null, 2]) {
+        await db.insert(entries, { form: letter, fields: pages === null ? { title: 'no pages' } : { pages } });
+      }
+      // Another person's letter, and Ada's entry of another form: neither is hers to find here.
+      await systemDb.insert(entries, { owner: ben, form: letter, fields: { pages: 9 } });
+      await db.insert(entries, { form: receipt, fields: { pages: 8 } });
+      const byPages = (desc: boolean) => letters().sort([{ field: 'fields', property: 'pages', desc }]);
+
+      expect(pagesOf(await db.query(entries, byPages(true).paginate({ start: 0, end: 10 })))).toEqual([3, 2, 1, null]);
+      expect(pagesOf(await db.query(entries, byPages(false).paginate({ start: 0, end: 10 })))).toEqual([1, 2, 3, null]);
+      expect(pagesOf(await db.query(entries, byPages(true).paginate({ start: 0, end: 2 })))).toEqual([3, 2]);
+      expect(pagesOf([await db.get(entries, byPages(false))])).toEqual([1]);
+    });
+
+    test('a row the table’s own rule keeps from its caller is not answered, and the window fills from the rows after it', async () => {
+      await standing(letter, 'pages', 'number');
+      for (const [pages, note] of [
+        [5, 'put away'],
+        [4, null],
+        [3, 'put away'],
+        [2, 'put away'],
+        [1, null],
+      ] as [number, string | null][]) {
+        await db.insert(entries, { form: letter, note, fields: { pages } });
+      }
+      scene.hideNoted = true;
+
+      const rows = await db.query(
+        entries,
+        letters()
+          .sort([{ field: 'fields', property: 'pages', desc: true }])
+          .paginate({ start: 0, end: 2 })
+      );
+
+      expect(pagesOf(rows)).toEqual([4, 1]);
+    });
+
+    test('each comparison on a property answers the rows the same test answers over the same rows in memory: a number, a text without regard to case, a time', async () => {
+      await standing(letter, 'pages', 'number');
+      await standing(letter, 'title', 'text');
+      await standing(letter, 'due', 'time');
+      const written: Entry['fields'][] = [
+        { pages: 1, title: 'Alpha', due: '2026-12-01' },
+        { pages: 2, title: 'alto', due: '2026-12-10' },
+        { pages: 3, title: 'BETA', due: '2026-12-20T07:10:00Z' },
+        { pages: 4, title: 'beta max', due: '2027-01-05' },
+        { title: 'Gamma' },
+        { pages: 6 },
+        {},
+      ];
+      const rows: Entry[] = [];
+      for (const fields of written) {
+        rows.push(await db.insert(entries, { form: letter, fields }));
+      }
+      const has = (value: unknown) => value !== undefined && value !== null;
+      const text = (fields: any) => (has(fields.title) ? String(fields.title).toLowerCase() : undefined);
+      const time = (fields: any) => (has(fields.due) ? new Date(fields.due).getTime() : undefined);
+      const on = (day: string) => new Date(day).getTime();
+      const comparisons: [property: string, operator: string, value: unknown, holds: (fields: any) => boolean][] = [
+        ['pages', '=', 2, (fields) => fields.pages === 2],
+        ['pages', '<>', 2, (fields) => has(fields.pages) && fields.pages !== 2],
+        ['pages', '<', 3, (fields) => has(fields.pages) && fields.pages < 3],
+        ['pages', '>=', 3, (fields) => has(fields.pages) && fields.pages >= 3],
+        ['pages', 'BETWEEN', [2, 4], (fields) => has(fields.pages) && fields.pages >= 2 && fields.pages <= 4],
+        ['pages', 'IN', [1, 6, 7], (fields) => [1, 6, 7].includes(fields.pages)],
+        ['pages', 'NOT IN', [1, 6], (fields) => has(fields.pages) && ![1, 6].includes(fields.pages)],
+        ['pages', 'IS NULL', undefined, (fields) => !has(fields.pages)],
+        ['pages', 'IS NOT NULL', undefined, (fields) => has(fields.pages)],
+        ['title', '=', 'beta', (fields) => text(fields) === 'beta'],
+        ['title', '!=', 'ALPHA', (fields) => has(fields.title) && text(fields) !== 'alpha'],
+        ['title', '>', 'b', (fields) => has(fields.title) && (text(fields) as string) > 'b'],
+        ['title', 'IN', ['ALTO', 'gamma'], (fields) => ['alto', 'gamma'].includes(text(fields) as string)],
+        ['title', 'LIKE', 'Al%', (fields) => has(fields.title) && (text(fields) as string).indexOf('al') === 0],
+        ['title', 'NOT LIKE', 'al%', (fields) => has(fields.title) && (text(fields) as string).indexOf('al') !== 0],
+        ['title', 'LIKE', 'beta', (fields) => text(fields) === 'beta'],
+        ['due', '>=', '2026-12-10', (fields) => has(fields.due) && (time(fields) as number) >= on('2026-12-10')],
+        [
+          'due',
+          '<',
+          new Date('2026-12-20T07:10:00Z'),
+          (fields) => has(fields.due) && (time(fields) as number) < on('2026-12-20T07:10:00Z'),
+        ],
+        ['due', '=', '2026-12-01', (fields) => time(fields) === on('2026-12-01')],
+        [
+          'due',
+          'BETWEEN',
+          ['2026-12-05', '2026-12-31'],
+          (fields) =>
+            has(fields.due) &&
+            (time(fields) as number) >= on('2026-12-05') &&
+            (time(fields) as number) <= on('2026-12-31'),
+        ],
+      ];
+
+      for (const [property, operator, value, holds] of comparisons) {
+        const condition: any =
+          value === undefined
+            ? { field: 'fields', property, operator }
+            : { field: 'fields', property, operator, value };
+        const answered: Entry[] = await db.query(
+          entries,
+          letters().condition(condition).paginate({ start: 0, end: 20 })
+        );
+        const expected = rows.filter((row) => holds(row.fields)).map((row) => row.id);
+        expect([`${property} ${operator}`, answered.map((row) => row.id).sort()]).toEqual([
+          `${property} ${operator}`,
+          expected.sort(),
+        ]);
+      }
     });
   });
 
