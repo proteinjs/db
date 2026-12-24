@@ -1,7 +1,7 @@
 import { ParameterizationConfig, QueryBuilder } from '@proteinjs/db-query';
 import { Table } from '../Table';
 import { DbDriver } from '../Db';
-import { LiveDeleteRowsOlderThan } from './SchemaOperations';
+import { LiveDeleteRowsOlderThan, LiveIndex } from './SchemaOperations';
 
 export class SchemaMetadata {
   constructor(
@@ -145,4 +145,15 @@ export class SchemaMetadata {
    * declaration at table load where the driver's reader has no such method.
    */
   getDeleteRowsOlderThan?(table: Table<any>): Promise<LiveDeleteRowsOlderThan | null>;
+
+  /**
+   * The table's standing indexes with the order each stores its columns in: what
+   * {@link getIndexes} answers, and for each index the columns it stores largest first
+   * (`Table.indexes`, `desc`). OPTIONAL, and not implemented here: a metadata reader implements it
+   * when it reads that order from its database. `TableManager` reads the standing indexes through
+   * it where it stands, in the place of `getIndexes` and never beside it, and refuses a declared
+   * `desc` at table load where the driver's reader has no such method: a direction it could not
+   * read back would look like a changed index at every start.
+   */
+  getLiveIndexes?(table: Table<any>): Promise<{ [keyName: string]: LiveIndex }>;
 }

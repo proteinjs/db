@@ -134,8 +134,16 @@ export abstract class Table<T extends Record> implements Loadable, CustomSeriali
    * `unique: true` creates a UNIQUE index (composite uniqueness lives here; single-column
    * uniqueness can also use `ColumnOptions.unique`). Name unique indexes with a `_unique`
    * suffix — schema metadata classifies unique indexes by that suffix.
+   *
+   * `desc` names the columns of the index that it stores largest first (for a time: newest
+   * first), so a read in that order walks the index as it stands instead of sorting. An index
+   * that names none is made exactly as before. The schema sync compares a declared index with a
+   * standing one by its columns AND their order, so an index declared in another order is another
+   * index: give it a name of its own and retire the old name (`retiredIndexes`). A driver whose
+   * schema reader does not read the order a standing index stores its columns in refuses a
+   * declared `desc` at table load.
    */
-  public indexes: { columns: (keyof T)[]; name?: string; unique?: boolean }[] = [];
+  public indexes: { columns: (keyof T)[]; name?: string; unique?: boolean; desc?: (keyof T)[] }[] = [];
   /**
    * The names of indexes this table once declared and has since RETIRED. The schema sync drops a
    * physical index of this table by one of these names wherever it finds one — unique or not,

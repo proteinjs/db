@@ -1,4 +1,5 @@
-import { Record, StringColumn, Table, withRecordColumns } from '@proteinjs/db';
+import moment from 'moment';
+import { DateTimeColumn, LiveIndex, Record, StringColumn, Table, withRecordColumns } from '@proteinjs/db';
 import { SpannerDriver } from '@proteinjs/db-driver-spanner';
 import { getDropTestTable } from './util/getDropTestTable';
 import { SpannerEmulatorProvisioner } from './util/SpannerEmulatorProvisioner';
@@ -45,6 +46,9 @@ const memberTable = (): Table<Member> =>
   })();
 
 type SpannerTableManager = ReturnType<SpannerDriver['getTableManager']>;
+
+/** This driver's reader of a table's standing indexes with the order each stores its columns in. */
+type LiveIndexesReader = { getLiveIndexes(table: Table<any>): Promise<{ [indexName: string]: LiveIndex }> };
 
 /** House-style access to the driver-specific classifiers. */
 const classifier = (tableManager: SpannerTableManager) =>
@@ -101,10 +105,12 @@ describe('a retired index dropped under contention', () => {
     // mockImplementationOnce affects only the planning read; the reconcile's own verification
     // re-read sees the true (post-winner) schema.
     const loserTm = spannerDriver.getTableManager();
-    const realGetIndexes = loserTm.schemaMetadata.getIndexes.bind(loserTm.schemaMetadata);
-    jest.spyOn(loserTm.schemaMetadata, 'getIndexes').mockImplementationOnce(async (table) => ({
-      ...(await realGetIndexes(table)),
-      [RETIRED]: ['email'],
+    // The planning read is the reader of the standing indexes with their order: the one the sync reads through.
+    const loserMetadata = loserTm.schemaMetadata as unknown as LiveIndexesReader;
+    const realGetLiveIndexes = loserMetadata.getLiveIndexes.bind(loserMetadata);
+    jest.spyOn(loserMetadata, 'getLiveIndexes').mockImplementationOnce(async (table) => ({
+      ...(await realGetLiveIndexes(table)),
+      [RETIRED]: { columns: ['email'], desc: [] },
     }));
     const loserWarnSpy = spyOnReconcileWarn(loserTm);
 
@@ -157,4 +163,60 @@ describe('a retired index dropped under contention', () => {
     expect(classifier(tableManager).isAlreadyAbsentError(new Error('Index not found'))).toBe(false);
     expect(classifier(tableManager).isAlreadyAbsentError(undefined)).toBe(false);
   });
+});
+
+/**
+ * An index that says which of its columns it stores largest first (`Table.indexes`, `desc`), on
+ * real Spanner: the schema sync makes it so, and a second sync finds it as declared and asks the
+ * database for nothing.
+ */
+describe('an index declared with a column stored newest first', () => {
+  const VISITS = 'db_test_index_order';
+  const NEWEST = `${VISITS}_team_newest_seen`;
+
+  interface Visit extends Record {
+    team?: string;
+    seenAt?: moment.Moment;
+  }
+
+  /** The visits table: one index by team, and within a team the newest visit first. */
+  const visitTable = (): Table<Visit> =>
+    new (class extends Table<Visit> {
+      name = VISITS;
+      columns = withRecordColumns<Visit>({
+        team: new StringColumn('team'),
+        seenAt: new DateTimeColumn('seen_at'),
+      });
+      indexes: Table<Visit>['indexes'] = [{ name: NEWEST, columns: ['team', 'seenAt'], desc: ['seenAt'] }];
+    })();
+
+  const dropTable = getDropTestTable(spannerDriver);
+  const tableManager = spannerDriver.getTableManager();
+  const liveIndexes = async () =>
+    await (tableManager.schemaMetadata as unknown as LiveIndexesReader).getLiveIndexes(visitTable());
+
+  beforeAll(async () => {
+    await SpannerEmulatorProvisioner.ensureProvisioned(spannerConfig);
+    await dropTable(visitTable());
+  }, 60000);
+
+  afterAll(async () => {
+    await dropTable(visitTable());
+    SpannerEmulatorProvisioner.release();
+  }, 60000);
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  test('the schema sync makes it so, and a second sync asks the database for nothing', async () => {
+    await tableManager.loadTable(visitTable());
+    expect((await liveIndexes())[NEWEST]).toEqual({ columns: ['team', 'seen_at'], desc: ['seen_at'] });
+
+    const schemaUpdates = jest.spyOn(spannerDriver, 'runUpdateSchema');
+    await tableManager.loadTable(visitTable());
+
+    expect(schemaUpdates).not.toHaveBeenCalled();
+    expect((await liveIndexes())[NEWEST]).toEqual({ columns: ['team', 'seen_at'], desc: ['seen_at'] });
+  }, 60000);
 });

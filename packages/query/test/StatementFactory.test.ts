@@ -82,4 +82,21 @@ describe('StatementFactory', () => {
     expect(result.namedParams?.params).toEqual({ param0: 'USA' });
     expect(result.namedParams?.types).toEqual({ param0: 'string' });
   });
+
+  test('Create Index Statement: a column the index stores largest first is written DESC, and an index that names none is written as it always was', () => {
+    const factory = new StatementFactory<Employee>();
+
+    expect(factory.createIndex({ columns: ['country', 'age'] }, tableName).sql).toBe(
+      'CREATE INDEX Employee_country_age ON `Employee`(`country`, `age`)'
+    );
+    expect(
+      factory.createIndex(
+        { name: 'by_country_oldest_first', columns: ['country', 'age', 'name'], desc: ['age'] },
+        tableName
+      ).sql
+    ).toBe('CREATE INDEX by_country_oldest_first ON `Employee`(`country`, `age` DESC, `name`)');
+    expect(factory.createIndex({ columns: 'age', unique: true, desc: ['age'] }, tableName).sql).toBe(
+      'CREATE UNIQUE INDEX Employee_age_unique ON `Employee`(`age` DESC)'
+    );
+  });
 });
