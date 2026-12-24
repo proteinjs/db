@@ -1,6 +1,17 @@
 import moment from 'moment';
-import { DateTimeColumn, LiveIndex, Record, StringColumn, Table, withRecordColumns } from '@proteinjs/db';
+import { Database } from '@google-cloud/spanner';
+import {
+  DateTimeColumn,
+  Db,
+  LiveIndex,
+  QueryBuilder,
+  Record,
+  StringColumn,
+  Table,
+  withRecordColumns,
+} from '@proteinjs/db';
 import { SpannerDriver } from '@proteinjs/db-driver-spanner';
+import { TransactionContext } from '@proteinjs/db-transaction-context';
 import { getDropTestTable } from './util/getDropTestTable';
 import { SpannerEmulatorProvisioner } from './util/SpannerEmulatorProvisioner';
 import '../generated/test/index';
@@ -218,5 +229,25 @@ describe('an index declared with a column stored newest first', () => {
 
     expect(schemaUpdates).not.toHaveBeenCalled();
     expect((await liveIndexes())[NEWEST]).toEqual({ columns: ['team', 'seen_at'], desc: ['seen_at'] });
+  }, 60000);
+
+  test('a read that names the index is sent with the name in Spanner’s own words, and the database answers it', async () => {
+    await tableManager.loadTable(visitTable());
+    const db = new Db<Visit>(spannerDriver, () => visitTable(), new TransactionContext(), true);
+    const database = (spannerDriver as unknown as { getSpannerDb(): Database }).getSpannerDb();
+    const sent = jest.spyOn(database, 'run');
+
+    const rows = await db.query(
+      visitTable(),
+      new QueryBuilder<Visit>(VISITS).throughIndex(NEWEST).sort([{ field: 'seenAt', desc: true }])
+    );
+
+    expect(rows).toEqual([]);
+    const statementsSent = (sent.mock.calls as unknown[][]).map(([query]) =>
+      typeof query === 'string' ? query : (query as { sql: string }).sql
+    );
+    expect(statementsSent.filter((sql) => sql.includes(VISITS))).toEqual([
+      `SELECT * FROM \`${VISITS}\`@{FORCE_INDEX=${NEWEST}} ORDER BY \`seen_at\` DESC;`,
+    ]);
   }, 60000);
 });

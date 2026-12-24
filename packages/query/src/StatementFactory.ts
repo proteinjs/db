@@ -40,6 +40,13 @@ export interface StatementConfig extends ParameterizationConfig {
    * only (the placeholder is `@name`); optional — without it the placeholder binds bare.
    */
   paramExpression?: (placeholder: string, type: ParamType) => string;
+  /**
+   * The driver's text for the index a read names (`QueryBuilder.throughIndex`), set into the read's
+   * statement right after the table's name — e.g. Spanner `@{FORCE_INDEX=<name>}`. `indexName`
+   * arrives checked as a plain name. Optional: a driver without it has no word for naming an index,
+   * and a read that names one is refused at statement generation.
+   */
+  throughIndexExpression?: (indexName: string) => string;
 }
 
 interface Column {

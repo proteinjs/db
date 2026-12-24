@@ -501,4 +501,14 @@ describe('the rebuild of a builder read from a text', () => {
     change(description);
     expect(() => QueryBuilder.rebuiltFrom(description, none)).toThrow(/no query was built|no statement was written/);
   });
+
+  it('a description that names the index its read goes through is not rebuilt: only the running code names one', () => {
+    const named = () => employees().throughIndex('Employee_by_department');
+
+    expect(() => QueryBuilder.rebuiltFrom(read(named()), none)).toThrow(/no query was built/);
+    // The running code's own builder of the same read is written.
+    expect(named().toSql({ dbName, throughIndexExpression: (indexName) => `@{FORCE_INDEX=${indexName}}` }).sql).toBe(
+      'SELECT * FROM `test`.`Employee`@{FORCE_INDEX=Employee_by_department};'
+    );
+  });
 });
