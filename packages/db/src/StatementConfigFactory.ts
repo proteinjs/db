@@ -38,6 +38,7 @@ export class StatementConfigFactory {
       ...(this.isQueryConfig(config) && {
         handleCaseSensitivity: config.handleCaseSensitivity,
         dateTruncExpression: config.dateTruncExpression,
+        throughIndexExpression: config.throughIndexExpression,
       }),
     };
   }

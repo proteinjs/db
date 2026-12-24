@@ -40,6 +40,13 @@ export interface StatementConfig extends ParameterizationConfig {
    * only (the placeholder is `@name`); optional — without it the placeholder binds bare.
    */
   paramExpression?: (placeholder: string, type: ParamType) => string;
+  /**
+   * The driver's text for the index a read names (`QueryBuilder.throughIndex`), set into the read's
+   * statement right after the table's name — e.g. Spanner `@{FORCE_INDEX=<name>}`. `indexName`
+   * arrives checked as a plain name. Optional: a driver without it has no word for naming an index,
+   * and a read that names one is refused at statement generation.
+   */
+  throughIndexExpression?: (indexName: string) => string;
 }
 
 interface Column {
@@ -63,6 +70,8 @@ interface Index {
   name?: string;
   columns: string | string[];
   unique?: boolean;
+  /** The columns of `columns` the index stores largest first (for a time: newest first). */
+  desc?: string[];
 }
 
 export interface AlterTableParams {
@@ -207,8 +216,16 @@ export class StatementFactory<T> {
     };
   }
 
+  /**
+   * The statement that makes an index. A column the index stores largest first (`Index.desc`) is
+   * written with `DESC` after its name; an index that names none is written as it always was.
+   */
   createIndex(index: Index, tableName: string): Statement {
-    const sql = `CREATE${index.unique ? ' UNIQUE' : ''} INDEX ${StatementUtil.getIndexName(tableName, index)} ON \`${tableName}\`(\`${typeof index.columns === 'string' ? index.columns : index.columns.join('`, `')}\`)`;
+    const largestFirst = index.desc ?? [];
+    const columns = (typeof index.columns === 'string' ? [index.columns] : index.columns)
+      .map((column) => `\`${column}\`${largestFirst.indexOf(column) !== -1 ? ' DESC' : ''}`)
+      .join(', ');
+    const sql = `CREATE${index.unique ? ' UNIQUE' : ''} INDEX ${StatementUtil.getIndexName(tableName, index)} ON \`${tableName}\`(${columns})`;
     return { sql };
   }
 

@@ -24,7 +24,7 @@ interface Member extends Record {
 const TABLE_NAME = 'member';
 const RETIRED = `${TABLE_NAME}_email_unique`;
 const DECLARED = `${TABLE_NAME}_team_email_unique`;
-type Index = { name?: string; columns: (keyof Member)[]; unique?: boolean };
+type Index = { name?: string; columns: (keyof Member)[]; unique?: boolean; desc?: (keyof Member)[] };
 
 /** The member table, declaring `indexes` and retiring `retired`. */
 const tableWhere = (
@@ -67,8 +67,12 @@ describe('retired indexes at the reconcile', () => {
   let altered: TableChanges[];
   let schemaReads: number;
 
-  /** A manager over a table whose live indexes are `live`, reached through its internals. */
-  const managerWhere = (live: Live): ManagerInternals => {
+  /**
+   * A manager over a table whose live indexes are `live`, reached through its internals. With
+   * `largestFirst`, its metadata reader also reads which columns each standing index stores
+   * largest first; without it, the reader reads no such order.
+   */
+  const managerWhere = (live: Live, largestFirst?: Live): ManagerInternals => {
     const manager = new TableManager(
       { getDbName: () => 'test', runQuery: async () => [] } as never,
       { getType: () => 'STRING(255)' } as never,
@@ -82,6 +86,17 @@ describe('retired indexes at the reconcile', () => {
         getUniqueColumns: async () => [],
         getForeignKeys: async () => ({}),
         getIndexes: async () => live,
+        ...(largestFirst
+          ? {
+              getLiveIndexes: async () => {
+                const liveIndexes: { [indexName: string]: { columns: string[]; desc: string[] } } = {};
+                for (const indexName of Object.keys(live)) {
+                  liveIndexes[indexName] = { columns: live[indexName], desc: largestFirst[indexName] ?? [] };
+                }
+                return liveIndexes;
+              },
+            }
+          : {}),
       } as never
     );
     const internals = manager as unknown as ManagerInternals;
@@ -204,6 +219,56 @@ describe('retired indexes at the reconcile', () => {
         `An index cannot be both declared and retired: ${DECLARED}`
       );
       expect(() => manager.validateRetiredIndexes(tableWhere([RETIRED, 'member_by_team']))).not.toThrow();
+    });
+  });
+
+  describe('an index that says which of its columns it stores largest first', () => {
+    const NEWEST = `${TABLE_NAME}_team_newest_email`;
+    const declared: Index[] = [{ name: NEWEST, columns: ['team', 'email'], desc: ['email'] }];
+
+    test('the standing index stores it so: nothing is asked of the driver, at this start and at the next', async () => {
+      const manager = managerWhere({ PRIMARY_KEY: ['id'], [NEWEST]: ['team', 'email'] }, { [NEWEST]: ['email'] });
+
+      await manager.alterTableIfChanged(tableWhere([], declared));
+      await manager.alterTableIfChanged(tableWhere([], declared));
+
+      expect(altered).toEqual([]);
+    });
+
+    test('the standing index stores the same columns smallest first: it is another index, dropped, and the declared one is asked for with its order', async () => {
+      await managerWhere({ PRIMARY_KEY: ['id'], [NEWEST]: ['team', 'email'] }, {}).alterTableIfChanged(
+        tableWhere([], declared)
+      );
+
+      expect(altered).toHaveLength(1);
+      expect(altered[0].indexesToCreate).toEqual([{ name: NEWEST, columns: ['team', 'email'], desc: ['email'] }]);
+      expect(altered[0].indexesToDrop).toEqual([{ name: NEWEST, columns: ['team', 'email'] }]);
+    });
+
+    test('an index that names no such column beside a standing one stored largest first: the two differ, as the other way round', async () => {
+      await managerWhere(
+        { PRIMARY_KEY: ['id'], [NEWEST]: ['team', 'email'] },
+        { [NEWEST]: ['email'] }
+      ).alterTableIfChanged(tableWhere([], [{ name: NEWEST, columns: ['team', 'email'] }]));
+
+      expect(altered).toHaveLength(1);
+      expect(altered[0].indexesToCreate).toEqual([{ name: NEWEST, columns: ['team', 'email'] }]);
+      expect((altered[0].indexesToCreate[0] as { desc?: string[] }).desc).toBeUndefined();
+    });
+
+    test('refused at table load, before any schema is read: a driver that reads no such order, and a column that is none of the index’s', async () => {
+      const readsNoOrder = managerWhere({ PRIMARY_KEY: ['id'] });
+      await expect(readsNoOrder.loadSingleTable(tableWhere([], declared))).rejects.toThrow(
+        `(${TABLE_NAME}) The index ${NEWEST} cannot declare \`desc\`: this driver does not read the order a standing index stores its columns in`
+      );
+
+      const readsTheOrder = managerWhere({ PRIMARY_KEY: ['id'] }, {});
+      await expect(
+        readsTheOrder.loadSingleTable(tableWhere([], [{ name: NEWEST, columns: ['team'], desc: ['email'] }]))
+      ).rejects.toThrow(`(${TABLE_NAME}) The index ${NEWEST} cannot declare \`desc\`: email is no column of the index`);
+
+      expect(schemaReads).toBe(0);
+      expect(altered).toEqual([]);
     });
   });
 });

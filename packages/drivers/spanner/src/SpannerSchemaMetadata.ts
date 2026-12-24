@@ -1,4 +1,11 @@
-import { LiveDeleteRowsOlderThan, ParameterizationConfig, QueryBuilder, SchemaMetadata, Table } from '@proteinjs/db';
+import {
+  LiveDeleteRowsOlderThan,
+  LiveIndex,
+  ParameterizationConfig,
+  QueryBuilder,
+  SchemaMetadata,
+  Table,
+} from '@proteinjs/db';
 
 export class SpannerSchemaMetadata extends SchemaMetadata {
   async tableExists(table: Table<any>): Promise<boolean> {
@@ -127,22 +134,41 @@ export class SpannerSchemaMetadata extends SchemaMetadata {
   }
 
   async getIndexes(table: Table<any>): Promise<{ [keyName: string]: string[] }> {
+    const liveIndexes = await this.getLiveIndexes(table);
+    const indexes: { [keyName: string]: string[] } = {};
+    for (const indexName in liveIndexes) {
+      indexes[indexName] = liveIndexes[indexName].columns;
+    }
+
+    return indexes;
+  }
+
+  /**
+   * The table's standing indexes as Spanner reports them, in one read of
+   * `INFORMATION_SCHEMA.INDEX_COLUMNS`: each index's columns in their order, and the ones it stores
+   * largest first (`COLUMN_ORDERING` reads `DESC`), which is what a declared `desc` of
+   * `Table.indexes` is compared with at the schema sync.
+   */
+  async getLiveIndexes(table: Table<any>): Promise<{ [keyName: string]: LiveIndex }> {
     const qb = new QueryBuilder('INDEX_COLUMNS')
       .condition({ field: 'TABLE_NAME', operator: '=', value: table.name })
       .sort([{ field: 'ORDINAL_POSITION', desc: false }]);
     const generateStatement = (config: ParameterizationConfig) => qb.toSql({ dbName: 'INFORMATION_SCHEMA', ...config });
     const results: any[] = await this.dbDriver.runQuery(generateStatement);
-    const indexes: { [keyName: string]: string[] } = {};
+    const indexes: { [keyName: string]: LiveIndex } = {};
     for (const row of results) {
       if (!row['INDEX_NAME']) {
         continue;
       }
 
       if (!indexes[row['INDEX_NAME']]) {
-        indexes[row['INDEX_NAME']] = [];
+        indexes[row['INDEX_NAME']] = { columns: [], desc: [] };
       }
 
-      indexes[row['INDEX_NAME']].push(row['COLUMN_NAME']);
+      indexes[row['INDEX_NAME']].columns.push(row['COLUMN_NAME']);
+      if (row['COLUMN_ORDERING'] === 'DESC') {
+        indexes[row['INDEX_NAME']].desc.push(row['COLUMN_NAME']);
+      }
     }
 
     return indexes;
