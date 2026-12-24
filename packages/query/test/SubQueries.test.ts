@@ -3,9 +3,32 @@ import { QueryBuilder } from '../src/QueryBuilder';
 describe('QueryBuilder - Sub Query Support', () => {
   interface Employee {
     id: number;
+    name?: string;
     department: string;
     salary: number;
     yearsOfExperience: number;
+    manager?: number;
+  }
+
+  interface Badge {
+    id: number;
+    employee: number;
+    holder: string;
+    year: number;
+    issued: Date;
+  }
+
+  interface Revoked {
+    id: number;
+    badge: number;
+    year: number;
+  }
+
+  /** A table that holds one row for each employee it names: a desk, an absence. */
+  interface OfAnEmployee {
+    employee: number;
+    room: string;
+    year: number;
   }
 
   const dbName = 'test';
@@ -178,5 +201,278 @@ describe('QueryBuilder - Sub Query Support', () => {
     };
     const action = () => qb.condition(invalidCondition);
     expect(action).toThrowError(new Error('Must use a new QueryBuilder instance for subquery'));
+  });
+
+  // A not-in of a query means "a row is left out when the query holds a row with its value". It is written as
+  // NOT EXISTS, and the statement's own table is named by a second name: t0, and t1 for a query inside it.
+  test("A not-in of a query is written as a not-exists that names the statement's table by its second name", () => {
+    // Employees of one department who hold no badge of one year
+    const badgesOfTheYear = new QueryBuilder<Badge>('Badge')
+      .select({ fields: ['employee'] })
+      .condition({ field: 'year', operator: '=', value: 2026 });
+    const qb = new QueryBuilder<Employee>(tableName)
+      .condition({ field: 'department', operator: '=', value: 'Engineering' })
+      .condition({ field: 'id', operator: 'NOT IN', value: badgesOfTheYear });
+
+    // Values in place
+    let result = qb.toSql({ dbName });
+    expect(result.sql).toBe(
+      "SELECT * FROM `test`.`Employee` AS t0 WHERE `department` = 'Engineering' AND NOT EXISTS (SELECT 1 FROM `test`.`Badge` WHERE `employee` = t0.`id` AND `year` = 2026);"
+    );
+
+    // Bound by place
+    result = qb.toSql({ dbName, useParams: true });
+    expect(result.sql).toBe(
+      'SELECT * FROM `test`.`Employee` AS t0 WHERE `department` = ? AND NOT EXISTS (SELECT 1 FROM `test`.`Badge` WHERE `employee` = t0.`id` AND `year` = ?);'
+    );
+    expect(result.params).toEqual(['Engineering', 2026]);
+
+    // Bound by name, with types, and no database's name in front
+    result = qb.toSql({ useParams: true, useNamedParams: true });
+    expect(result.sql).toBe(
+      'SELECT * FROM `Employee` AS t0 WHERE `department` = @param0 AND NOT EXISTS (SELECT 1 FROM `Badge` WHERE `employee` = t0.`id` AND `year` = @sq0_param0);'
+    );
+    expect(result.namedParams?.params).toEqual({ param0: 'Engineering', sq0_param0: 2026 });
+    expect(result.namedParams?.types).toEqual({ param0: 'string', sq0_param0: 'number' });
+  });
+
+  test("A not-in of a query of the same table reads the inner table bare and the statement's own row by its second name", () => {
+    // Employees who manage nobody in one department
+    const managersInTheDepartment = new QueryBuilder<Employee>(tableName)
+      .select({ fields: ['manager'] })
+      .condition({ field: 'department', operator: '=', value: 'Engineering' });
+    const qb = new QueryBuilder<Employee>(tableName).condition({
+      field: 'id',
+      operator: 'NOT IN',
+      value: managersInTheDepartment,
+    });
+
+    let result = qb.toSql({ dbName });
+    expect(result.sql).toBe(
+      "SELECT * FROM `test`.`Employee` AS t0 WHERE NOT EXISTS (SELECT 1 FROM `test`.`Employee` WHERE `manager` = t0.`id` AND `department` = 'Engineering');"
+    );
+
+    result = qb.toSql({ dbName, useParams: true });
+    expect(result.sql).toBe(
+      'SELECT * FROM `test`.`Employee` AS t0 WHERE NOT EXISTS (SELECT 1 FROM `test`.`Employee` WHERE `manager` = t0.`id` AND `department` = ?);'
+    );
+    expect(result.params).toEqual(['Engineering']);
+
+    result = qb.toSql({ useParams: true, useNamedParams: true });
+    expect(result.sql).toBe(
+      'SELECT * FROM `Employee` AS t0 WHERE NOT EXISTS (SELECT 1 FROM `Employee` WHERE `manager` = t0.`id` AND `department` = @sq0_param0);'
+    );
+    expect(result.namedParams?.params).toEqual({ sq0_param0: 'Engineering' });
+    expect(result.namedParams?.types).toEqual({ sq0_param0: 'string' });
+  });
+
+  test('Two not-ins and an in between them name their parameters by one count in the order written', () => {
+    // Employees with no badge of one year, with a desk in one room, and with no absence of another year
+    const ofAnEmployee = (table: string) => new QueryBuilder<OfAnEmployee>(table).select({ fields: ['employee'] });
+    const qb = new QueryBuilder<Employee>(tableName)
+      .condition({
+        field: 'id',
+        operator: 'NOT IN',
+        value: ofAnEmployee('Badge').condition({ field: 'year', operator: '=', value: 2026 }),
+      })
+      .condition({
+        field: 'id',
+        operator: 'IN',
+        value: ofAnEmployee('Desk').condition({ field: 'room', operator: '=', value: 'A1' }),
+      })
+      .condition({
+        field: 'id',
+        operator: 'NOT IN',
+        value: ofAnEmployee('Absence').condition({ field: 'year', operator: '=', value: 2025 }),
+      });
+
+    let result = qb.toSql({ dbName });
+    expect(result.sql).toBe(
+      "SELECT * FROM `test`.`Employee` AS t0 WHERE NOT EXISTS (SELECT 1 FROM `test`.`Badge` WHERE `employee` = t0.`id` AND `year` = 2026) AND `id` IN (SELECT `employee` FROM `test`.`Desk` WHERE `room` = 'A1') AND NOT EXISTS (SELECT 1 FROM `test`.`Absence` WHERE `employee` = t0.`id` AND `year` = 2025);"
+    );
+
+    result = qb.toSql({ dbName, useParams: true });
+    expect(result.sql).toBe(
+      'SELECT * FROM `test`.`Employee` AS t0 WHERE NOT EXISTS (SELECT 1 FROM `test`.`Badge` WHERE `employee` = t0.`id` AND `year` = ?) AND `id` IN (SELECT `employee` FROM `test`.`Desk` WHERE `room` = ?) AND NOT EXISTS (SELECT 1 FROM `test`.`Absence` WHERE `employee` = t0.`id` AND `year` = ?);'
+    );
+    expect(result.params).toEqual([2026, 'A1', 2025]);
+
+    result = qb.toSql({ useParams: true, useNamedParams: true });
+    expect(result.sql).toBe(
+      'SELECT * FROM `Employee` AS t0 WHERE NOT EXISTS (SELECT 1 FROM `Badge` WHERE `employee` = t0.`id` AND `year` = @sq0_param0) AND `id` IN (SELECT `employee` FROM `Desk` WHERE `room` = @sq1_param0) AND NOT EXISTS (SELECT 1 FROM `Absence` WHERE `employee` = t0.`id` AND `year` = @sq2_param0);'
+    );
+    expect(result.namedParams?.params).toEqual({ sq0_param0: 2026, sq1_param0: 'A1', sq2_param0: 2025 });
+    expect(result.namedParams?.types).toEqual({ sq0_param0: 'number', sq1_param0: 'string', sq2_param0: 'number' });
+  });
+
+  test('A not-in of a query inside a group is written at its place', () => {
+    const qb = new QueryBuilder<Employee>(tableName).or([
+      { field: 'department', operator: '=', value: 'Engineering' },
+      {
+        operator: 'AND',
+        children: [
+          { field: 'salary', operator: '>', value: 50000 },
+          { field: 'id', operator: 'NOT IN', value: new QueryBuilder<Badge>('Badge').select({ fields: ['employee'] }) },
+        ],
+      },
+    ]);
+
+    let result = qb.toSql({ dbName });
+    expect(result.sql).toBe(
+      "SELECT * FROM `test`.`Employee` AS t0 WHERE (`department` = 'Engineering' OR (`salary` > 50000 AND NOT EXISTS (SELECT 1 FROM `test`.`Badge` WHERE `employee` = t0.`id`)));"
+    );
+
+    result = qb.toSql({ dbName, useParams: true });
+    expect(result.sql).toBe(
+      'SELECT * FROM `test`.`Employee` AS t0 WHERE (`department` = ? OR (`salary` > ? AND NOT EXISTS (SELECT 1 FROM `test`.`Badge` WHERE `employee` = t0.`id`)));'
+    );
+    expect(result.params).toEqual(['Engineering', 50000]);
+
+    result = qb.toSql({ useParams: true, useNamedParams: true });
+    expect(result.sql).toBe(
+      'SELECT * FROM `Employee` AS t0 WHERE (`department` = @param0 OR (`salary` > @param1 AND NOT EXISTS (SELECT 1 FROM `Badge` WHERE `employee` = t0.`id`)));'
+    );
+    expect(result.namedParams?.params).toEqual({ param0: 'Engineering', param1: 50000 });
+    expect(result.namedParams?.types).toEqual({ param0: 'string', param1: 'number' });
+  });
+
+  test('A not-in inside the inner query of a not-in gives each level its own second name', () => {
+    // Employees who hold no badge that was not revoked in one year
+    const revokedInTheYear = new QueryBuilder<Revoked>('Revoked')
+      .select({ fields: ['badge'] })
+      .condition({ field: 'year', operator: '=', value: 2026 });
+    const badgesNotRevoked = new QueryBuilder<Badge>('Badge')
+      .select({ fields: ['employee'] })
+      .condition({ field: 'id', operator: 'NOT IN', value: revokedInTheYear });
+    const qb = new QueryBuilder<Employee>(tableName).condition({
+      field: 'id',
+      operator: 'NOT IN',
+      value: badgesNotRevoked,
+    });
+
+    let result = qb.toSql({ dbName });
+    expect(result.sql).toBe(
+      'SELECT * FROM `test`.`Employee` AS t0 WHERE NOT EXISTS (SELECT 1 FROM `test`.`Badge` AS t1 WHERE `employee` = t0.`id` AND NOT EXISTS (SELECT 1 FROM `test`.`Revoked` WHERE `badge` = t1.`id` AND `year` = 2026));'
+    );
+
+    result = qb.toSql({ dbName, useParams: true });
+    expect(result.sql).toBe(
+      'SELECT * FROM `test`.`Employee` AS t0 WHERE NOT EXISTS (SELECT 1 FROM `test`.`Badge` AS t1 WHERE `employee` = t0.`id` AND NOT EXISTS (SELECT 1 FROM `test`.`Revoked` WHERE `badge` = t1.`id` AND `year` = ?));'
+    );
+    expect(result.params).toEqual([2026]);
+
+    result = qb.toSql({ useParams: true, useNamedParams: true });
+    expect(result.sql).toBe(
+      'SELECT * FROM `Employee` AS t0 WHERE NOT EXISTS (SELECT 1 FROM `Badge` AS t1 WHERE `employee` = t0.`id` AND NOT EXISTS (SELECT 1 FROM `Revoked` WHERE `badge` = t1.`id` AND `year` = @sq0_sq0_param0));'
+    );
+    expect(result.namedParams?.params).toEqual({ sq0_sq0_param0: 2026 });
+    expect(result.namedParams?.types).toEqual({ sq0_sq0_param0: 'number' });
+  });
+
+  test("An in whose inner query holds a not-in gives that inner query its second name, and the statement's own table none", () => {
+    // Employees who hold a badge that was never revoked
+    const badgesNeverRevoked = new QueryBuilder<Badge>('Badge').select({ fields: ['employee'] }).condition({
+      field: 'id',
+      operator: 'NOT IN',
+      value: new QueryBuilder<Revoked>('Revoked').select({ fields: ['badge'] }),
+    });
+    const qb = new QueryBuilder<Employee>(tableName).condition({
+      field: 'id',
+      operator: 'IN',
+      value: badgesNeverRevoked,
+    });
+
+    let result = qb.toSql({ dbName });
+    expect(result.sql).toBe(
+      'SELECT * FROM `test`.`Employee` WHERE `id` IN (SELECT `employee` FROM `test`.`Badge` AS t1 WHERE NOT EXISTS (SELECT 1 FROM `test`.`Revoked` WHERE `badge` = t1.`id`));'
+    );
+
+    result = qb.toSql({ dbName, useParams: true });
+    expect(result.sql).toBe(
+      'SELECT * FROM `test`.`Employee` WHERE `id` IN (SELECT `employee` FROM `test`.`Badge` AS t1 WHERE NOT EXISTS (SELECT 1 FROM `test`.`Revoked` WHERE `badge` = t1.`id`));'
+    );
+    expect(result.params).toEqual([]);
+
+    result = qb.toSql({ useParams: true, useNamedParams: true });
+    expect(result.sql).toBe(
+      'SELECT * FROM `Employee` WHERE `id` IN (SELECT `employee` FROM `Badge` AS t1 WHERE NOT EXISTS (SELECT 1 FROM `Revoked` WHERE `badge` = t1.`id`));'
+    );
+    expect(result.namedParams?.params).toEqual({});
+  });
+
+  test("A field compared through the driver's own text keeps that text around the outer column", () => {
+    // Each table names its own columns, and the driver writes a text column that is compared without case in a text
+    // of its own
+    const columns: { [table: string]: { [property: string]: string } } = {
+      Employee: { name: 'full_name' },
+      Badge: { holder: 'holder_name' },
+    };
+    const config = {
+      resolveFieldName: (table: string, property: string) => columns[table][property],
+      handleCaseSensitivity: (_table: string, column: string, caseSensitive: boolean) =>
+        caseSensitive ? column : `LOWER(${column})`,
+    };
+    const qb = new QueryBuilder<Employee>(tableName).condition(
+      { field: 'name', operator: 'NOT IN', value: new QueryBuilder<Badge>('Badge').select({ fields: ['holder'] }) },
+      undefined,
+      false
+    );
+
+    expect(qb.toSql(config).sql).toBe(
+      'SELECT * FROM `Employee` AS t0 WHERE NOT EXISTS (SELECT 1 FROM `Badge` WHERE `holder_name` = LOWER(t0.`full_name`));'
+    );
+    expect(qb.toSql({ ...config, useParams: true }).sql).toBe(
+      'SELECT * FROM `Employee` AS t0 WHERE NOT EXISTS (SELECT 1 FROM `Badge` WHERE `holder_name` = LOWER(t0.`full_name`));'
+    );
+    expect(qb.toSql({ ...config, useParams: true, useNamedParams: true }).sql).toBe(
+      'SELECT * FROM `Employee` AS t0 WHERE NOT EXISTS (SELECT 1 FROM `Badge` WHERE `holder_name` = LOWER(t0.`full_name`));'
+    );
+  });
+
+  test.each<[string, () => QueryBuilder<Badge>]>([
+    [
+      'selects no column',
+      () => new QueryBuilder<Badge>('Badge').condition({ field: 'year', operator: '=', value: 2026 }),
+    ],
+    ['selects none of its columns by name', () => new QueryBuilder<Badge>('Badge').select({ fields: [] })],
+    ['selects two columns', () => new QueryBuilder<Badge>('Badge').select({ fields: ['employee', 'year'] })],
+    [
+      'holds an aggregate',
+      () =>
+        new QueryBuilder<Badge>('Badge')
+          .select({ fields: ['employee'] })
+          .aggregate({ function: 'COUNT', resultProp: 'n' }),
+    ],
+    ['holds a group', () => new QueryBuilder<Badge>('Badge').select({ fields: ['employee'] }).groupBy(['employee'])],
+    [
+      'holds a time bucket',
+      () =>
+        new QueryBuilder<Badge>('Badge')
+          .select({ fields: ['employee'] })
+          .timeBucket({ field: 'issued', unit: 'day', resultProp: 'day' }),
+    ],
+    ['holds a sort', () => new QueryBuilder<Badge>('Badge').select({ fields: ['employee'] }).sort([{ field: 'year' }])],
+    [
+      'holds a page',
+      () => new QueryBuilder<Badge>('Badge').select({ fields: ['employee'] }).paginate({ start: 0, end: 10 }),
+    ],
+  ])('A not-in of a query that %s is refused and no statement is written', (_shape, inner) => {
+    const config = { dbName, dateTruncExpression: (column: string, unit: string) => `TRUNC(${column}, '${unit}')` };
+    const qb = new QueryBuilder<Employee>(tableName).condition({ field: 'id', operator: 'NOT IN', value: inner() });
+    expect(() => qb.toSql(config)).toThrow(/a query handed to NOT IN is .* no statement was written$/);
+  });
+
+  test('A not-in refuses a builder that was read from a text in the words every query inside a statement is refused in', () => {
+    const readFromAText = new QueryBuilder<Badge>('Badge').select({ fields: ['employee'] }).markReadFromText();
+    const qb = new QueryBuilder<Employee>(tableName).condition({
+      field: 'id',
+      operator: 'NOT IN',
+      value: readFromAText,
+    });
+    expect(() => qb.toSql({ dbName })).toThrow(
+      new Error(
+        'QueryBuilder: a query inside a statement is one the running code made, not one read from a text — no statement was written'
+      )
+    );
   });
 });

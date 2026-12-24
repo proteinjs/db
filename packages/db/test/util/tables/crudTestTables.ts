@@ -1,4 +1,14 @@
-import { withRecordColumns, Record, BooleanColumn, DateColumn, StringColumn, Table } from '@proteinjs/db';
+import {
+  withRecordColumns,
+  Record,
+  BooleanColumn,
+  DateColumn,
+  IntegerColumn,
+  Reference,
+  ReferenceColumn,
+  StringColumn,
+  Table,
+} from '@proteinjs/db';
 
 export interface Employee extends Record {
   name: string;
@@ -38,7 +48,27 @@ export class ReservedWordTestTable extends Table<ReservedWordTest> {
   });
 }
 
+export interface Badge extends Record {
+  /** The employee who holds the badge. A badge nobody holds has no value here. */
+  employee?: Reference<Employee> | null;
+  year?: number;
+}
+
+/**
+ * A child table as they are commonly declared: its reference column carries the exact name of the table it points
+ * at. So a statement on the employee table that reads this table inside one of its conditions meets a column named
+ * as the statement's own table.
+ */
+export class BadgeTestTable extends Table<Badge> {
+  name = 'db_test_badge';
+  columns: Table<Badge>['columns'] = withRecordColumns<Badge>({
+    employee: new ReferenceColumn<Employee>('db_test_employee', 'db_test_employee', false),
+    year: new IntegerColumn('year'),
+  });
+}
+
 export const crudTestTables = {
   Employee: new EmployeeTestTable() as Table<Employee>,
   ReservedWordTest: new ReservedWordTestTable() as Table<ReservedWordTest>,
+  Badge: new BadgeTestTable() as Table<Badge>,
 };

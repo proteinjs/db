@@ -1,0 +1,12 @@
+{
+  "branch": "feat/a-not-in-of-a-query-is-written-as-no-row-exists",
+  "packages": ["query", "db", "drivers/spanner", "drivers/knex"],
+  "suites": [
+    "packages/query/",
+    "packages/db/",
+    "packages/drivers/spanner/test/Crud.test.ts",
+    "packages/drivers/knex/test/Crud.test.ts"
+  ],
+  "removes": [],
+  "notes": "NEEDS FIRST: nothing. WHAT IT IS: the statement writer writes a condition whose operator is NOT IN and whose value is a query as NOT EXISTS (SELECT 1 FROM the query's table WHERE its one selected column = the outer row's column AND the query's own conditions), and a statement that holds such a condition names its own table by a second name (t0; t1 for the table of a query inside it) in a read's FROM, an update's target and a delete's target. A query handed to NOT IN that is anything but one select of one field and a choice of rows is refused, and no statement is written. A statement with no not-in of a query, every other operator that takes a query and a NOT IN of a list are written as before. TWO SOURCE FILES: packages/query/src/QueryBuilder.ts and packages/query/src/StatementFactory.ts. THE CASES: packages/query/test/SubQueries.test.ts and packages/query/test/StatementFactory.test.ts, whole statements in the three styles; and one case of six parts among the reusable cases (packages/db/test/reusable/CrudTests.ts, with one more table in packages/db/test/util/tables/crudTestTables.ts), which each driver's Crud suite runs on its own database. THE SUITES NAMED HERE: the query package's (every suite the change reaches), the db package's own, and each driver's Crud suite. NOT PUBLISHED: the publish waits for the word of whoever handed this task."
+}

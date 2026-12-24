@@ -15,6 +15,13 @@ export interface Select<T> {
  */
 export const LOGICAL_OPERATORS = ['AND', 'OR'] as const;
 export type LogicalOperator = (typeof LOGICAL_OPERATORS)[number];
+/**
+ * A condition's operators. `NOT IN` of a query means "a row is left out when the query holds a row with its
+ * value": an inner row with no value does not empty the answer, and an outer row with no value is kept. It is
+ * written as NOT EXISTS, and the database answers it by a key only where an index of the inner table can be
+ * entered by the inner column. The names `t0`, `t1` and on are the writer's own: a column of such a name in an
+ * inner table would hide the outer row.
+ */
 export const OPERATORS = [
   '=',
   '<>',
@@ -216,6 +223,18 @@ export class QueryBuilder<T = any> {
       const type = (this.graph.node(id) as { type?: unknown } | undefined)?.type;
       return type === 'CONDITION' || type === 'LOGICAL';
     });
+  }
+
+  /**
+   * The second name a statement gives this builder's table, or none. A table gets one only where something
+   * names it: where a condition of this builder, at any depth of its groups, is a not-in of a query. That
+   * condition is written as "no row of the query's table holds this row's value" and names this row by the
+   * second name ({@link toWhereClause}), so whatever writes this builder's table writes the name after it: a
+   * read's FROM, an update's and a delete's target. `depth` is how many queries this one is written inside:
+   * `t0` names a statement's own table, `t1` the table of a query inside it.
+   */
+  secondNameOfItsTable(depth: number = 0): string | undefined {
+    return this.holdsANotInOfAQuery(this.rootId) ? QueryBuilder.secondName(depth) : undefined;
   }
 
   /**
@@ -595,6 +614,11 @@ export class QueryBuilder<T = any> {
     return rootChildren.filter((id) => (this.graph.node(id) as any)?.type === 'SORT');
   }
 
+  /**
+   * The conditions of this query, as a WHERE clause. Where they hold a not-in of a query they name this
+   * builder's table by its second name: whatever writes the table in front of this clause writes that name after
+   * it ({@link secondNameOfItsTable}).
+   */
   toWhereClause(config: StatementConfig, statementParamManager?: StatementParamManager): Statement {
     QueryBuilder.theCodesOwnToWrite(this);
     const paramManager = statementParamManager ? statementParamManager : new StatementParamManager(config);
@@ -626,6 +650,16 @@ export class QueryBuilder<T = any> {
 
           if (node.empty) {
             return `1=0`;
+          } else if (QueryBuilder.isANotInOfAQuery(node)) {
+            // "No row of the query's table holds this row's value." The query is written as the rows that hold it
+            // (toSqlOfTheRowsThatHold), and this row is named by its table's second name: under the table's own
+            // name it would be taken for a column of the inner table that is named as this table, or for the
+            // inner table itself where the query reads the same table.
+            const ownColumn = processedFieldName.replace(
+              fieldNameWithBackticks,
+              () => `${QueryBuilder.secondName(paramManager.depth)}.${fieldNameWithBackticks}`
+            );
+            return paramManager.noRowHolds(node.value, ownColumn);
           } else if (isInstanceOf(processedValue, QueryBuilder)) {
             const valueStr = paramManager.parameterize(processedValue, 'subquery');
             return `${processedFieldName} ${node.operator} ${valueStr}`;
@@ -687,14 +721,20 @@ export class QueryBuilder<T = any> {
     return { sql: whereClause, ...paramManager.getParams() };
   }
 
-  toSql(config: StatementConfig): Statement {
+  /**
+   * The statement of this query. `depth` is how many queries this one is written inside: none for a statement's
+   * own query, one more for each query it stands inside, as whatever writes a query inside a statement says
+   * ({@link StatementParamManager.parameterize}). It numbers the second name of this query's table
+   * ({@link secondNameOfItsTable}).
+   */
+  toSql(config: StatementConfig, depth: number = 0): Statement {
     let select: Select<any> | undefined;
     const aggregates: string[] = [];
     const groupBys: string[] = [];
     const bucketSelects: string[] = [];
     let pagination: Pagination | undefined;
     const sortClauses: string[] = [];
-    const paramManager = new StatementParamManager(config);
+    const paramManager = new StatementParamManager(config, depth);
 
     // Define a recursive function to process nodes and statement parts
     const processNode = (nodeId: string): string => {
@@ -800,7 +840,7 @@ export class QueryBuilder<T = any> {
     }
     selectParts.push(...bucketSelects, ...aggregates);
     sql += selectParts.length > 0 ? selectParts.join(', ') : '*';
-    sql += ` FROM ${config.dbName ? `${QueryBuilder.quoted(config.dbName)}.` : ''}${QueryBuilder.quoted(this.tableName)}`;
+    sql += ` FROM ${this.tableWritten(config, depth)}`;
 
     if (whereClause.length > 0) {
       sql += ` ${whereClause}`;
@@ -821,6 +861,32 @@ export class QueryBuilder<T = any> {
     }
 
     sql = sql.trim() + ';';
+    return { sql, ...paramManager.getParams() };
+  }
+
+  /**
+   * This query as a not-in holds it ({@link StatementParamManager.noRowHolds}): the rows of its table that hold
+   * the outer row's value, for the test that no such row exists. It is written as
+   * `SELECT 1 FROM <its table> WHERE <the one column it selects> = <the outer row's column>`, and then its own
+   * conditions as {@link toWhereClause} writes them. The outer row's column arrives as the statement writes it,
+   * under the second name of the outer table. A bare name inside this query means this query's own table.
+   *
+   * This is the statement writer's own way in. `outerColumn` is text the writer wrote, and it is set into the
+   * statement as it is: it is never a value a caller was handed.
+   *
+   * A query handed to a not-in is one select of one field and a choice of rows, and nothing else. An aggregate,
+   * a group-by, a time bucket, a sort and a page say what a read answers, which "no row holds this value" cannot
+   * say: no statement is written from a query that holds one.
+   */
+  toSqlOfTheRowsThatHold(outerColumn: string, config: StatementConfig, depth: number): Statement {
+    const paramManager = new StatementParamManager(config, depth);
+    const { sql: whereClause } = this.toWhereClause(config, paramManager);
+    const field = this.theOneFieldOfAChoiceOfRows();
+    const column = QueryBuilder.quoted(
+      config.resolveFieldName ? config.resolveFieldName(this.tableName, field) : field
+    );
+    const itsConditions = whereClause.length > 0 ? ` AND ${whereClause.slice('WHERE '.length)}` : '';
+    const sql = `SELECT 1 FROM ${this.tableWritten(config, depth)} WHERE ${column} = ${outerColumn}${itsConditions};`;
     return { sql, ...paramManager.getParams() };
   }
 
@@ -875,6 +941,58 @@ export class QueryBuilder<T = any> {
         `QueryBuilder: a builder read from a text is rebuilt before a statement is written from it — no statement was written`
       );
     }
+  }
+
+  /**
+   * This builder's table as a statement names it: the database's name in front where the configuration gives
+   * one, and the table's second name after it where the statement gives it one ({@link secondNameOfItsTable}).
+   */
+  private tableWritten(config: StatementConfig, depth: number): string {
+    const secondName = this.secondNameOfItsTable(depth);
+    return `${config.dbName ? `${QueryBuilder.quoted(config.dbName)}.` : ''}${QueryBuilder.quoted(this.tableName)}${secondName ? ` AS ${secondName}` : ''}`;
+  }
+
+  /** Whether a part under `partId`, at any depth of its groups, is a not-in of a query. */
+  private holdsANotInOfAQuery(partId: string): boolean {
+    const partIds: string[] = this.graph.successors(partId) || [];
+    return partIds.some((id) => {
+      const part: any = this.graph.node(id);
+      return part?.type === 'LOGICAL' ? this.holdsANotInOfAQuery(id) : QueryBuilder.isANotInOfAQuery(part);
+    });
+  }
+
+  /** Whether a part is a condition the writer writes as "no row exists": a not-in whose value is a query. */
+  private static isANotInOfAQuery(part: any): boolean {
+    return (
+      part?.type === 'CONDITION' && part.operator === 'NOT IN' && !part.empty && isInstanceOf(part.value, QueryBuilder)
+    );
+  }
+
+  /** The second name of the table of a query that is written inside `depth` others: the writer's own. */
+  private static secondName(depth: number): string {
+    return `t${depth}`;
+  }
+
+  /**
+   * The one field a query handed to a not-in selects. Such a query is one select of one field and a choice of
+   * rows, and nothing else ({@link toSqlOfTheRowsThatHold}), or no statement is written.
+   */
+  private theOneFieldOfAChoiceOfRows(): string {
+    const partIds: string[] = this.graph.successors(this.rootId) || [];
+    const parts: any[] = partIds.map((id) => this.graph.node(id));
+    const selects = parts.filter((part) => part?.type === 'SELECT');
+    const fields: unknown[] =
+      selects.length === 1 && selects[0].fields ? QueryBuilder.list(selects[0].fields, `a select's fields`) : [];
+    const aChoiceOfRows = parts.every(
+      (part) => part?.type === 'SELECT' || part?.type === 'CONDITION' || part?.type === 'LOGICAL'
+    );
+    if (fields.length !== 1 || !aChoiceOfRows) {
+      throw new Error(
+        `QueryBuilder: a query handed to NOT IN is one select of one field and a choice of rows, and nothing else — no statement was written`
+      );
+    }
+
+    return String(fields[0]);
   }
 
   private static notAQuery(why: string): Error {

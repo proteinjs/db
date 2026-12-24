@@ -82,4 +82,57 @@ describe('StatementFactory', () => {
     expect(result.namedParams?.params).toEqual({ param0: 'USA' });
     expect(result.namedParams?.types).toEqual({ param0: 'string' });
   });
+
+  test("An update's and a delete's statements name their table by the second name where their query holds a not-in of a query", () => {
+    interface Badge {
+      id: number;
+      employee: number;
+    }
+
+    const data: Partial<Employee> = { country: 'USA' };
+    const factory = new StatementFactory<Employee>();
+    // Employees who hold no badge
+    const queryBuilder = new QueryBuilder<Employee>(tableName).condition({
+      field: 'id',
+      operator: 'NOT IN',
+      value: new QueryBuilder<Badge>('Badge').select({ fields: ['employee'] }),
+    });
+
+    // Update: values in place, bound by place, bound by name
+    let result = factory.update(tableName, data, queryBuilder, { dbName });
+    expect(result.sql).toBe(
+      "UPDATE `test`.`Employee` AS t0 SET `country` = 'USA' WHERE NOT EXISTS (SELECT 1 FROM `test`.`Badge` WHERE `employee` = t0.`id`);"
+    );
+
+    result = factory.update(tableName, data, queryBuilder, { dbName, useParams: true });
+    expect(result.sql).toBe(
+      'UPDATE `test`.`Employee` AS t0 SET `country` = ? WHERE NOT EXISTS (SELECT 1 FROM `test`.`Badge` WHERE `employee` = t0.`id`);'
+    );
+    expect(result.params).toEqual(['USA']);
+
+    result = factory.update(tableName, data, queryBuilder, { useParams: true, useNamedParams: true });
+    expect(result.sql).toBe(
+      'UPDATE `Employee` AS t0 SET `country` = @param0 WHERE NOT EXISTS (SELECT 1 FROM `Badge` WHERE `employee` = t0.`id`);'
+    );
+    expect(result.namedParams?.params).toEqual({ param0: 'USA' });
+    expect(result.namedParams?.types).toEqual({ param0: 'string' });
+
+    // Delete: values in place, bound by place, bound by name
+    result = factory.delete(tableName, queryBuilder, { dbName });
+    expect(result.sql).toBe(
+      'DELETE FROM `test`.`Employee` AS t0 WHERE NOT EXISTS (SELECT 1 FROM `test`.`Badge` WHERE `employee` = t0.`id`);'
+    );
+
+    result = factory.delete(tableName, queryBuilder, { dbName, useParams: true });
+    expect(result.sql).toBe(
+      'DELETE FROM `test`.`Employee` AS t0 WHERE NOT EXISTS (SELECT 1 FROM `test`.`Badge` WHERE `employee` = t0.`id`);'
+    );
+    expect(result.params).toEqual([]);
+
+    result = factory.delete(tableName, queryBuilder, { useParams: true, useNamedParams: true });
+    expect(result.sql).toBe(
+      'DELETE FROM `Employee` AS t0 WHERE NOT EXISTS (SELECT 1 FROM `Badge` WHERE `employee` = t0.`id`);'
+    );
+    expect(result.namedParams?.params).toEqual({});
+  });
 });

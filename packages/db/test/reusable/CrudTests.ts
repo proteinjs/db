@@ -1,7 +1,7 @@
 import { QueryBuilder } from '@proteinjs/db-query';
-import { DbDriver, Db, Record, Table, DefaultTransactionContextFactory } from '@proteinjs/db';
+import { DbDriver, Db, Record, Reference, Table, DefaultTransactionContextFactory } from '@proteinjs/db';
 import { DbTestEnvironment } from '../util/DbTestEnvironment';
-import { crudTestTables, Employee, ReservedWordTest } from '../util/tables/crudTestTables';
+import { crudTestTables, Badge, Employee, ReservedWordTest } from '../util/tables/crudTestTables';
 import { columnTypesTestTables, TestRecord } from '../util/tables/columnTypesTestTables';
 
 export const crudTests = (
@@ -498,6 +498,117 @@ export const crudTests = (
       await db.delete(table, { id: insertedRecord1.id });
       await db.delete(table, { id: insertedRecord2.id });
     }, 30000);
+
+    describe('A not-in of a query leaves out exactly the rows the query holds', () => {
+      const employeeTable: Table<Employee> = crudTestTables.Employee;
+      const badgeTable: Table<Badge> = crudTestTables.Badge;
+      let ada: Employee;
+      let brent: Employee;
+      let cassidy: Employee;
+      let adas2025: Badge;
+      let brents2025: Badge;
+      let brents2026: Badge;
+      let nobodys2026: Badge;
+
+      const names = (employees: Employee[]) => employees.map((employee) => employee.name).sort();
+      const ids = (badges: Badge[]) => badges.map((badge) => badge.id).sort();
+      const theseEmployees = () =>
+        new QueryBuilder<Employee>(employeeTable.name).condition({
+          field: 'id',
+          operator: 'IN',
+          value: [ada.id, brent.id, cassidy.id],
+        });
+      const badgesOf = (year: number) =>
+        new QueryBuilder<Badge>(badgeTable.name).condition({ field: 'year', operator: '=', value: year });
+      /** Employees who hold no badge of a year. The table it reads inside holds a column named as the employee table. */
+      const employeesWithNoBadgeOf = (year: number) =>
+        theseEmployees().condition({
+          field: 'id',
+          operator: 'NOT IN',
+          value: badgesOf(year).select({ fields: ['employee'] }),
+        });
+      /** Badges of a year whose holder is none of the employees a query of the employee table answers. */
+      const badgesNotHeldBy = (year: number, employees: QueryBuilder<Employee>) =>
+        badgesOf(year).condition({
+          field: 'employee',
+          operator: 'NOT IN',
+          value: employees.select({ fields: ['id'] }),
+        });
+
+      beforeAll(async () => {
+        ada = await db.insert(employeeTable, { name: 'Ada', isRemote: true });
+        brent = await db.insert(employeeTable, { name: 'Brent', isRemote: false });
+        cassidy = await db.insert(employeeTable, { name: 'Cassidy', isRemote: false });
+        const heldBy = (employee: Employee) => new Reference<Employee>(employeeTable.name, employee.id);
+        adas2025 = await db.insert(badgeTable, { employee: heldBy(ada), year: 2025 });
+        brents2025 = await db.insert(badgeTable, { employee: heldBy(brent), year: 2025 });
+        brents2026 = await db.insert(badgeTable, { employee: heldBy(brent), year: 2026 });
+        nobodys2026 = await db.insert(badgeTable, { employee: null, year: 2026 });
+      }, 30000);
+
+      afterAll(async () => {
+        await db.delete(
+          badgeTable,
+          new QueryBuilder<Badge>(badgeTable.name).condition({
+            field: 'id',
+            operator: 'IN',
+            value: [adas2025.id, brents2025.id, brents2026.id, nobodys2026.id],
+          })
+        );
+        await db.delete(employeeTable, theseEmployees());
+      }, 30000);
+
+      test('it leaves out the rows the query holds and no other', async () => {
+        // The badges of 2025 whose holder does not work remotely: Ada does, so hers is left out
+        const remote = theseEmployees().condition({ field: 'isRemote', operator: '=', value: true });
+        expect(ids(await db.query(badgeTable, badgesNotHeldBy(2025, remote)))).toEqual(ids([brents2025]));
+      });
+
+      test('an inner row with no value does not empty the answer', async () => {
+        // The badges of 2026 are Brent's and one nobody holds
+        expect(names(await db.query(employeeTable, employeesWithNoBadgeOf(2026)))).toEqual(['Ada', 'Cassidy']);
+      });
+
+      test('an outer row with no value is kept', async () => {
+        // Of the badges of 2026, nobody's is not a remote employee's either
+        const remote = theseEmployees().condition({ field: 'isRemote', operator: '=', value: true });
+        expect(ids(await db.query(badgeTable, badgesNotHeldBy(2026, remote)))).toEqual(ids([brents2026, nobodys2026]));
+      });
+
+      test('a query of the same table inside answers as one of another table does', async () => {
+        // The badges of 2025 whose holder holds no badge of 2026, asked of the badge table itself, are the badges of
+        // 2025 whose holder is not Brent, asked through the employee table
+        const heldIn2026 = badgesOf(2026)
+          .condition({ field: 'employee', operator: 'IS NOT NULL' })
+          .select({ fields: ['employee'] });
+        const ofTheSameTable = badgesOf(2025).condition({ field: 'employee', operator: 'NOT IN', value: heldIn2026 });
+        const brentAlone = theseEmployees().condition({ field: 'name', operator: '=', value: 'Brent' });
+        const ofAnotherTable = badgesNotHeldBy(2025, brentAlone);
+
+        const answered = ids(await db.query(badgeTable, ofTheSameTable));
+        expect(answered).toEqual(ids([adas2025]));
+        expect(answered).toEqual(ids(await db.query(badgeTable, ofAnotherTable)));
+      });
+
+      test("an inner table that holds a column named as the statement's table answers the same rows", async () => {
+        // The badges of 2025 are Ada's and Brent's: no value is empty, so the rows are the ones NOT IN names
+        expect(names(await db.query(employeeTable, employeesWithNoBadgeOf(2025)))).toEqual(['Cassidy']);
+      });
+
+      test('an update by such a condition changes exactly those rows', async () => {
+        const updateCount = await db.update(
+          employeeTable,
+          { department: 'No badge of 2026' },
+          employeesWithNoBadgeOf(2026)
+        );
+        expect(updateCount).toBe(2);
+        const updated = await db.query(
+          employeeTable,
+          theseEmployees().condition({ field: 'department', operator: '=', value: 'No badge of 2026' })
+        );
+        expect(names(updated)).toEqual(['Ada', 'Cassidy']);
+      });
+    });
 
     test('Case sensitivity', async () => {
       const testEmployee: Omit<Employee, keyof Record> = {

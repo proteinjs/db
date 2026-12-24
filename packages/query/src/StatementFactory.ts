@@ -137,14 +137,14 @@ export class StatementFactory<T> {
       )
       .join(', ');
     const whereClause = queryBuilder.toWhereClause(config, paramManager);
-    const sql = `UPDATE ${config.dbName ? `\`${config.dbName}\`.` : ''}\`${tableName}\` SET ${setClauses} ${whereClause.sql};`;
+    const sql = `UPDATE ${config.dbName ? `\`${config.dbName}\`.` : ''}\`${tableName}\`${this.secondNameOf(queryBuilder)} SET ${setClauses} ${whereClause.sql};`;
     return { sql, ...paramManager.getParams() };
   }
 
   delete(tableName: string, queryBuilder: QueryBuilder<T>, config: StatementConfig): Statement {
     const paramManager = new StatementParamManager(config);
     const whereClause = queryBuilder.toWhereClause(config, paramManager);
-    const sql = `DELETE FROM ${config.dbName ? `\`${config.dbName}\`.` : ''}\`${tableName}\` ${whereClause.sql};`;
+    const sql = `DELETE FROM ${config.dbName ? `\`${config.dbName}\`.` : ''}\`${tableName}\`${this.secondNameOf(queryBuilder)} ${whereClause.sql};`;
     return { sql, ...paramManager.getParams() };
   }
 
@@ -216,6 +216,15 @@ export class StatementFactory<T> {
     const sql = `DROP INDEX ${StatementUtil.getIndexName(tableName, index)}`;
     return { sql };
   }
+
+  /**
+   * What follows the table an update or a delete names: ` AS t0` where its query names the table by that second
+   * name ({@link QueryBuilder.secondNameOfItsTable}), and nothing where it does not.
+   */
+  private secondNameOf(queryBuilder: QueryBuilder<T>): string {
+    const secondName = queryBuilder.secondNameOfItsTable();
+    return secondName ? ` AS ${secondName}` : '';
+  }
 }
 
 export class StatementUtil {
@@ -246,7 +255,14 @@ export class StatementParamManager {
   private paramCounter = 0;
   private subQueryCounter = 0;
 
-  constructor(private config: StatementConfig) {}
+  /**
+   * `depth` is how many queries the query whose values these are is written inside: none for a statement's own
+   * query. A query written inside that one stands one deeper ({@link QueryBuilder.toSql}).
+   */
+  constructor(
+    private config: StatementConfig,
+    public readonly depth: number = 0
+  ) {}
 
   /**
    * Process and parameterize values (ie. condition values), including handling subqueries
@@ -264,42 +280,10 @@ export class StatementParamManager {
       value = Array.isArray(value) ? value.map(momentToDate) : momentToDate(value);
     }
     if (isInstanceOf(value, QueryBuilder)) {
-      // A query inside a statement is written, not bound, and reads a table of its own: it is one the
-      // running code made. A builder read from a text is data, wherever it turns up as a value.
-      if (!QueryBuilder.isTheCodesOwn(value)) {
-        throw new Error(
-          `QueryBuilder: a query inside a statement is one the running code made, not one read from a text — no statement was written`
-        );
-      }
+      StatementParamManager.theCodesOwnQuery(value);
 
       // Generate SQL for the subquery
-      const subQuery = value.toSql(this.config);
-      if (this.config.useParams) {
-        if (this.config.useNamedParams && subQuery.namedParams) {
-          // Namespace subquery param names to avoid collisions and update SQL accordingly
-          const prefix = `sq${this.subQueryCounter++}_`;
-          let subSql = subQuery.sql.slice(0, -1); // Remove trailing semicolon
-
-          // Replace longer keys first to avoid double-replacement
-          const keys = Object.keys(subQuery.namedParams.params).sort((a, b) => b.length - a.length);
-
-          for (const key of keys) {
-            const newName = `${prefix}${key}`;
-            this.paramNames[newName] = subQuery.namedParams.params[key];
-            this.paramTypes[newName] = subQuery.namedParams.types[key];
-
-            // Replace occurrences of @key with @prefix_key in subquery SQL
-            const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-            const regex = new RegExp(`@${escapedKey}(?=\\b)`, 'g');
-            subSql = subSql.replace(regex, `@${newName}`);
-          }
-          return `(${subSql})`;
-        } else if (subQuery.params) {
-          // Append positional parameters from subquery
-          this.params.push(...subQuery.params);
-        }
-      }
-      return `(${subQuery.sql.slice(0, -1)})`; // Subquery SQL for non-parameterized config or when not using named params
+      return this.queryInside(value.toSql(this.config, this.depth + 1));
     } else if (this.config.useParams) {
       if (this.config.useNamedParams) {
         const paramName = `param${this.paramCounter++}`;
@@ -321,6 +305,19 @@ export class StatementParamManager {
     }
   }
 
+  /**
+   * A not-in of a query, written: `NOT EXISTS` over the rows of the query's table that hold the outer row's
+   * value ({@link QueryBuilder.toSqlOfTheRowsThatHold}). `outerColumn` is the outer row's column as the statement
+   * writes it, under the second name of the outer table: text the writer of conditions wrote
+   * ({@link QueryBuilder.toWhereClause}), set into the statement as it is and never a value a caller was handed.
+   * The query is checked as every query inside a statement is, and its parameters are named, numbered and ordered
+   * as those of every query inside a statement are.
+   */
+  noRowHolds(query: QueryBuilder<any>, outerColumn: string): string {
+    StatementParamManager.theCodesOwnQuery(query);
+    return `NOT EXISTS ${this.queryInside(query.toSqlOfTheRowsThatHold(outerColumn, this.config, this.depth + 1))}`;
+  }
+
   getParams(): {
     params?: any[];
     namedParams?: {
@@ -337,5 +334,50 @@ export class StatementParamManager {
     }
 
     return {};
+  }
+
+  /**
+   * A query inside the statement, written: its text between brackets, and its parameters taken among the
+   * statement's own.
+   */
+  private queryInside(subQuery: Statement): string {
+    if (this.config.useParams) {
+      if (this.config.useNamedParams && subQuery.namedParams) {
+        // Namespace subquery param names to avoid collisions and update SQL accordingly
+        const prefix = `sq${this.subQueryCounter++}_`;
+        let subSql = subQuery.sql.slice(0, -1); // Remove trailing semicolon
+
+        // Replace longer keys first to avoid double-replacement
+        const keys = Object.keys(subQuery.namedParams.params).sort((a, b) => b.length - a.length);
+
+        for (const key of keys) {
+          const newName = `${prefix}${key}`;
+          this.paramNames[newName] = subQuery.namedParams.params[key];
+          this.paramTypes[newName] = subQuery.namedParams.types[key];
+
+          // Replace occurrences of @key with @prefix_key in subquery SQL
+          const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const regex = new RegExp(`@${escapedKey}(?=\\b)`, 'g');
+          subSql = subSql.replace(regex, `@${newName}`);
+        }
+        return `(${subSql})`;
+      } else if (subQuery.params) {
+        // Append positional parameters from subquery
+        this.params.push(...subQuery.params);
+      }
+    }
+    return `(${subQuery.sql.slice(0, -1)})`; // Subquery SQL for non-parameterized config or when not using named params
+  }
+
+  /**
+   * A query inside a statement is written, not bound, and reads a table of its own: it is one the running code
+   * made. A builder read from a text is data, wherever it turns up as a value.
+   */
+  private static theCodesOwnQuery(query: unknown): void {
+    if (!QueryBuilder.isTheCodesOwn(query)) {
+      throw new Error(
+        `QueryBuilder: a query inside a statement is one the running code made, not one read from a text — no statement was written`
+      );
+    }
   }
 }
