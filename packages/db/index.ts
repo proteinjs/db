@@ -59,6 +59,9 @@ export * from './src/encryption/EncryptionTokenMaintenance';
 export * from './src/encryption/EncryptionLifecycleWalker';
 export * from './src/encryption/EncryptionDerivedTableRegistry';
 
+export * from './src/propertyIndex/PropertyIndexDeclaration';
+export * from './src/propertyIndex/PropertyIndexSchema';
+
 export * from './src/tables/tables';
 export * from './src/tables/MigrationTable';
 

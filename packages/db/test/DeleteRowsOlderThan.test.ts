@@ -3,7 +3,7 @@ import { SourceRepository } from '@proteinjs/reflection';
 import { TableManager } from '../src/schema/TableManager';
 import { LiveDeleteRowsOlderThan, TableChanges } from '../src/schema/SchemaOperations';
 import { Table } from '../src/Table';
-import { DateTimeColumn, ReferenceArrayColumn, StringColumn } from '../src/Columns';
+import { DateTimeColumn, ObjectColumn, ReferenceArrayColumn, StringColumn } from '../src/Columns';
 import { Record, withRecordColumns } from '../src/Record';
 import { moment } from '../src/opt/moment';
 
@@ -190,6 +190,17 @@ describe('a declared age-out at the reconcile', () => {
         }),
       },
       /would skip the work this table gives a delete: a searchable encrypted column/,
+    ],
+    [
+      'a column whose index rows go with the row',
+      { column: 'seenAt', days: 7 },
+      {
+        columns: withRecordColumns<any>({
+          seenAt: new DateTimeColumn('seen_at'),
+          facts: new ObjectColumn('facts', { propertyIndex: {} }),
+        }),
+      },
+      /would skip the work this table gives a delete: a property index/,
     ],
   ])('refused at table load, before any schema is read: %s', async (_name, declared, more, reason) => {
     const table = tableWhere(declared, more);

@@ -9,6 +9,7 @@ import { DateColumn, DateTimeColumn, DynamicReferenceColumn, DynamicReferenceTab
 import { StatementConfigFactory } from '../StatementConfigFactory';
 import { EncryptedColumns } from '../encryption/EncryptedColumns';
 import { findDbEncryptionConfig } from '../encryption/DbEncryptionConfig';
+import { PropertyIndexSchema } from '../propertyIndex/PropertyIndexSchema';
 
 /**
  * Thrown by the pre-sync duplicate check when a unique index is about to be added to an existing
@@ -139,9 +140,14 @@ export class TableManager {
    * table so it is created/altered alongside its base table. When the deployment turns on
    * `requireEncryptedDeclarations` (or `DB_REQUIRE_ENCRYPTED_DECLARATIONS=true`), every
    * text-holding column must declare `encrypted` — registration fails loudly here otherwise.
+   *
+   * The property-index pass (`ColumnOptions.propertyIndex`) runs at the same place: a
+   * declaration is validated, refused by name before any schema is read, and its two tables are
+   * appended so they are created/altered alongside the table that declares.
    */
   private prepareTablesForLoad(tables: Table<any>[]): Table<any>[] {
     const encryptedColumns = new EncryptedColumns();
+    const propertyIndexSchema = new PropertyIndexSchema();
     const requireDeclarations = this.requireEncryptedDeclarations();
     const prepared: Table<any>[] = [];
     for (const table of tables) {
@@ -154,6 +160,7 @@ export class TableManager {
       if (tokenTable) {
         prepared.push(tokenTable);
       }
+      prepared.push(...propertyIndexSchema.derivedTablesOf(table));
     }
 
     return prepared;
@@ -716,6 +723,10 @@ export class TableManager {
 
     if (new EncryptedColumns().tokenTableFor(table)) {
       work.push('a searchable encrypted column');
+    }
+
+    if (new PropertyIndexSchema().declares(table)) {
+      work.push('a property index');
     }
 
     return work;
