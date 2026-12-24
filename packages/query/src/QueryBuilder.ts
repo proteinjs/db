@@ -431,6 +431,26 @@ export class QueryBuilder<T = any> {
   }
 
   /**
+   * Writes `condition` in the place of a condition that stands in this builder, through the same
+   * normalization a condition a caller builds gets: a list that is empty becomes a condition that
+   * matches nothing. The place keeps its id and its parent. The transform phase replaces a
+   * condition so ({@link applyColumnTransforms}), and so does code that reads what a table's rule
+   * added to a builder and writes it back another way.
+   *
+   * @param nodeId the id of the condition's node in `graph`
+   * @param caseSensitive as in {@link condition}; exact when left out, as a replacement that
+   * targets what the library derived is
+   */
+  replaceCondition(nodeId: string, condition: Condition<T>, caseSensitive: boolean = true): this {
+    if ((this.graph.node(nodeId) as { type?: unknown } | undefined)?.type !== 'CONDITION') {
+      throw new Error(`QueryBuilder: '${nodeId}' is no condition of this builder — nothing was replaced`);
+    }
+
+    this.graph.setNode(nodeId, { ...this.normalizeCondition({ ...condition }, caseSensitive), type: 'CONDITION' });
+    return this;
+  }
+
+  /**
    * Shared normalization for caller-built conditions and transform-produced replacements
    * ({@link applyColumnTransforms}): empty IN sets become an empty-set condition (renders
    * `1=0`), undefined values fail loudly, and the case-sensitivity flag is stamped.
@@ -502,10 +522,7 @@ export class QueryBuilder<T = any> {
           if (this.isLogicalGroup(replacement)) {
             this.replaceNodeWithGroup(nodeId, replacement as LogicalGroup<T>);
           } else {
-            this.graph.setNode(nodeId, {
-              ...this.normalizeCondition({ ...(replacement as Condition<T>) }, true),
-              type: 'CONDITION',
-            });
+            this.replaceCondition(nodeId, replacement as Condition<T>);
           }
           break;
         }
