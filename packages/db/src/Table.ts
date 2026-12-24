@@ -33,23 +33,6 @@ export const tableByName = (name: string) => {
 };
 
 /**
- * Every table the library makes from a declaration of a table declared in source: the
- * search-token tables beside encrypted columns and the two tables of each property index. They
- * are no part of `getTables()`, so code that must reach every table of a kind (an account's
- * erasure of its scoped rows, for one) adds these to it.
- *
- * Each declared table is run through its derivations first, so the answer is whole in a process
- * that has not used every table yet, whether or not that process ran the schema sync.
- */
-export const getDerivedTables = (): Table<any>[] => {
-  for (const table of getTables()) {
-    ensureDerivedSchema(table);
-  }
-
-  return EncryptionDerivedTableRegistry.list();
-};
-
-/**
  * Table instances are constructed ad hoc all over consumer code, and the encryption-derived
  * physical schema (companion columns — see `EncryptedColumns.ensureSchema`) is injected
  * per-instance at the seams that use an instance. Name-based resolution is one of those

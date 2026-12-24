@@ -3,6 +3,8 @@ import { SourceRepository } from '@proteinjs/reflection';
 import {
   DateTimeColumn,
   Db,
+  DynamicReferenceColumn,
+  DynamicReferenceTableNameColumn,
   IndexedProperty,
   PropertyIndex,
   PropertyIndexRow,
@@ -33,7 +35,8 @@ import { SpannerEmulatorProvisioner } from './util/SpannerEmulatorProvisioner';
  * find.
  *
  * The entries table is a table of a stand-in kind (one column that says whose a row is, with its
- * read rule), and its index's two tables are made through that kind's own function.
+ * read rule), and its index table is made through that kind's own function. The books table is a
+ * table of a second stand-in kind, whose rows belong to a record that several people may read.
  *
  * The suite's tables and watchers are declared here and exported from nowhere, on purpose: the
  * reflection build registers every exported table and watcher of this folder for every suite, and
@@ -131,7 +134,101 @@ class PropertyEntryTable extends Table<Entry> {
       },
     }),
   });
-  indexes: Table<Entry>['indexes'] = [{ columns: ['owner', 'form'], name: 'db_test_property_entry_owner_form' }];
+  indexes: Table<Entry>['indexes'] = [{ columns: ['form'], name: 'db_test_property_entry_form' }];
+}
+
+const SHELVES = 'db_test_property_shelf';
+const SHELF_GRANTS = 'db_test_property_shelf_grant';
+const GENRES = 'db_test_property_genre';
+
+/** A record: what a book belongs to. */
+interface Shelf extends Record {
+  title: string;
+}
+
+class PropertyShelfTable extends Table<Shelf> {
+  name = SHELVES;
+  columns = withRecordColumns<Shelf>({
+    title: new StringColumn('title'),
+  });
+}
+
+/** Who may read the rows of a shelf: one row for each reader. */
+interface ShelfGrant extends Record {
+  shelf: string;
+  reader: string;
+}
+
+class PropertyShelfGrantTable extends Table<ShelfGrant> {
+  name = SHELF_GRANTS;
+  columns = withRecordColumns<ShelfGrant>({
+    shelf: new StringColumn('shelf', {}, 36),
+    reader: new StringColumn('reader', {}, 36),
+  });
+}
+
+/** A kind of book: its rows are what the books table's kind column refers to. */
+interface Genre extends Record {
+  name: string;
+}
+
+class PropertyGenreTable extends Table<Genre> {
+  name = GENRES;
+  columns = withRecordColumns<Genre>({
+    name: new StringColumn('name'),
+  });
+}
+
+/** Each person's own shelf: where a writer who names no shelf writes. Set by the cases of the kind. */
+const ownShelves: { [person: string]: Reference<Shelf> } = {};
+
+/**
+ * A stand-in for the function of a kind whose rows belong to a record: a reference that keeps its
+ * table's name beside it, the name forced for every writer, and a read rule that narrows a caller
+ * to the records a grant names them on, by a query of the grants inside the read.
+ */
+const withShelvedRecordColumns = (columns: any): any =>
+  Object.assign(
+    {
+      shelf: new DynamicReferenceColumn<Shelf>('shelf', 'shelf_table', false, {
+        defaultValue: async () => ownShelves[whoeverActs('write')],
+        addToQuery: async (qb: QueryBuilder, runAsSystem: boolean) => {
+          if (!runAsSystem) {
+            qb.condition({
+              field: 'shelf',
+              operator: 'IN',
+              value: new QueryBuilder<ShelfGrant>(SHELF_GRANTS)
+                .select({ fields: ['shelf'] })
+                .condition({ field: 'reader', operator: '=', value: whoeverActs('query') }),
+            });
+          }
+        },
+      }),
+      shelfTable: new DynamicReferenceTableNameColumn('shelf_table', 'shelf', {
+        defaultValue: async () => SHELVES,
+        forceDefaultValue: true,
+      }),
+    },
+    withRecordColumns<any>(columns)
+  );
+
+interface Book extends Record {
+  shelf?: Reference<Shelf> | null;
+  shelfTable?: string;
+  /** Says which properties `facts` holds: the declaration's kind, a row of the genres table. */
+  genre?: Reference<Genre> | null;
+  facts?: { [property: string]: unknown } | null;
+}
+
+class PropertyBookTable extends Table<Book> {
+  name = 'db_test_property_book';
+  columns: Table<Book>['columns'] = withShelvedRecordColumns({
+    genre: new ReferenceColumn<Genre>('genre', GENRES, false),
+    facts: new JsonColumn<Book['facts']>('facts', {
+      propertyIndex: { kind: 'genre', columns: withShelvedRecordColumns },
+    }),
+  });
+  indexes: Table<Book>['indexes'] = [{ columns: ['genre'], name: 'db_test_property_book_genre' }];
 }
 
 /** What the suite's watchers do, switched by each case; everything off is a table with no watcher. */
@@ -241,16 +338,25 @@ const spannerConfig = {
 
 const entries = new PropertyEntryTable() as Table<Entry>;
 const binders = new PropertyBinderTable() as Table<Binder>;
+const shelves = new PropertyShelfTable() as Table<Shelf>;
+const shelfGrants = new PropertyShelfGrantTable() as Table<ShelfGrant>;
+const genres = new PropertyGenreTable() as Table<Genre>;
+const books = new PropertyBookTable() as Table<Book>;
 /** The suite's own tables by name; any other name is the library's to find (its derived tables among them). */
 const getTable = (tableName: string): Table<any> =>
-  [entries, binders].find((table) => table.name === tableName) ?? tableByName(tableName);
+  [entries, binders, shelves, shelfGrants, genres, books].find((table) => table.name === tableName) ??
+  tableByName(tableName);
 const spannerDriver = new SpannerDriver(spannerConfig, getTable);
 
 const shape = new PropertyIndexSchema().shapeOf(entries, 'fields');
-/** The index's two tables, typed loosely: their rows also hold the kind's own column and the copies. */
+/** The index's two tables, typed loosely: the index rows also hold the kind's own column and the copies. */
 const index = shape.indexTable as Table<any>;
 const properties = shape.propertiesTable as Table<any>;
 const folderCopy = shape.included.find((included) => included.base === 'folder')!.copy;
+
+const bookShape = new PropertyIndexSchema().shapeOf(books, 'facts');
+const bookIndex = bookShape.indexTable as Table<any>;
+const bookProperties = bookShape.propertiesTable as Table<any>;
 
 const scene: PropertyIndexScene = { keepRows: false, refuseIndexRows: false, told: [] };
 
@@ -258,13 +364,17 @@ const scene: PropertyIndexScene = { keepRows: false, refuseIndexRows: false, tol
 type PropertyIndexInternals = {
   windowRows: number;
   start(work: () => Promise<void>, failure: string, property: IndexedProperty): void;
-  fillWindow(propertyId: string, after: string | undefined): Promise<string[] | undefined>;
+  window(propertyId: string, state: 'building' | 'removing', after: string | undefined): Promise<string[] | undefined>;
   fillBatch(propertyId: string, rowIds: string[]): Promise<boolean>;
-  removeBatch(propertyId: string): Promise<boolean | undefined>;
+  removeBatch(propertyId: string, rowIds: string[]): Promise<boolean>;
 };
 
 type SourceRepositoryInternals = { objectCache: { [qualifiedName: string]: unknown[] } };
 const objectCache = () => (SourceRepository.get() as unknown as SourceRepositoryInternals).objectCache;
+// The books table joins the tables declared in source for this suite alone: a delete of a genre
+// finds the declaring columns whose rows' kinds are genres among the declared tables.
+const tablesBefore = SourceRepository.get().objects('@proteinjs/db/Table');
+objectCache()['@proteinjs/db/Table'] = [...tablesBefore, books];
 // The suite's watchers join the roster BEFORE its Dbs are made: a Db's construction builds the
 // runner's watcher map from the roster.
 const watchersBefore = SourceRepository.get().objects('@proteinjs/db/TableWatcher');
@@ -289,11 +399,13 @@ const receipt = 'receipt';
 
 describe('a table whose JSON column declares a property index', () => {
   const dropTable = getDropTestTable(spannerDriver);
-  const suiteTables = [index, properties, entries, binders];
+  const entryTables = [index, properties, entries, binders];
+  const bookTables = [bookIndex, bookProperties, books, genres, shelves, shelfGrants];
+  const suiteTables = [...entryTables, ...bookTables];
 
-  /** A property that is indexed for a form's entries of one person and stands, written as the library's own code writes it. */
-  const standing = async (form: string, owner: string, property: string, propertyType: PropertyIndexType) =>
-    await systemDb.insert(properties, { kind: form, owner, property, propertyType, state: 'standing' });
+  /** A property that is indexed for a form's entries and stands, written as the library's own code writes it. */
+  const standing = async (form: string, property: string, propertyType: PropertyIndexType) =>
+    await systemDb.insert(properties, { kind: form, property, propertyType, state: 'standing' });
 
   /** What one index row holds: its value in its own type, `null` where the row has none. */
   const valueOf = (indexRow: any): unknown => {
@@ -322,9 +434,12 @@ describe('a table whose JSON column declares a property index', () => {
     for (const table of suiteTables) {
       await dropTable(table);
     }
-    await spannerDriver.getTableManager().loadTable(binders);
-    // With the entries table, the schema sync makes its index's two tables.
+    for (const table of [binders, shelves, shelfGrants, genres]) {
+      await spannerDriver.getTableManager().loadTable(table);
+    }
+    // With a declaring table, the schema sync makes its index's two tables.
     await spannerDriver.getTableManager().loadTable(entries);
+    await spannerDriver.getTableManager().loadTable(books);
     // A delete reads every table that can hold a reference to the deleted rows: any registered
     // dynamic reference column can point at any table. Those tables must exist.
     const holdsDynamicReference = (table: Table<any>) =>
@@ -341,21 +456,26 @@ describe('a table whose JSON column declares a property index', () => {
       await dropTable(table);
     }
     objectCache()['@proteinjs/db/TableWatcher'] = watchersBefore;
+    objectCache()['@proteinjs/db/Table'] = tablesBefore;
     await SpannerEmulatorProvisioner.release();
   }, 60000);
+
+  const emptied = async (tables: Table<any>[]) => {
+    for (const table of tables) {
+      await spannerDriver.runDml(() => ({ sql: `DELETE FROM \`${table.name}\` WHERE TRUE` }));
+    }
+  };
 
   beforeEach(async () => {
     scene.keepRows = false;
     scene.refuseIndexRows = false;
     scene.told.length = 0;
     actAs(ada);
-    for (const table of suiteTables) {
-      await spannerDriver.runDml(() => ({ sql: `DELETE FROM \`${table.name}\` WHERE TRUE` }));
-    }
+    await emptied(entryTables);
   });
 
   test('a row and its index rows are one commit: when the write of its index rows fails, the insert fails and no row is stored', async () => {
-    await standing(letter, ada, 'pages', 'number');
+    await standing(letter, 'pages', 'number');
     scene.refuseIndexRows = true;
 
     await expect(db.insert(entries, { form: letter, note: 'refused', fields: { pages: 3 } })).rejects.toThrow(
@@ -366,7 +486,7 @@ describe('a table whose JSON column declares a property index', () => {
   });
 
   test('an update by id writes the new value on the index row of its row; a row whose form has no indexed property holds none', async () => {
-    await standing(letter, ada, 'pages', 'number');
+    await standing(letter, 'pages', 'number');
     const ofAnIndexedForm = await db.insert(entries, { form: letter, fields: { pages: 3 } });
     const ofAnotherForm = await db.insert(entries, { form: receipt, fields: { pages: 3 } });
     expect(await heldBy(ofAnIndexedForm.id)).toEqual([['pages', 3]]);
@@ -380,8 +500,7 @@ describe('a table whose JSON column declares a property index', () => {
   });
 
   test('an update by a query changes the index rows of exactly the rows it wrote; an update by id that the rule of its caller kept from its row changes none', async () => {
-    await standing(letter, ada, 'pages', 'number');
-    await standing(letter, ben, 'pages', 'number');
+    await standing(letter, 'pages', 'number');
     const adas = await db.insert(entries, { form: letter, folder: 'in', fields: { pages: 1 } });
     actAs(ben);
     const bens = await db.insert(entries, { form: letter, folder: 'in', fields: { pages: 1 } });
@@ -398,7 +517,7 @@ describe('a table whose JSON column declares a property index', () => {
   });
 
   test('a delete by id, a delete by a query and a cascade leave no index row; a row a before-delete watcher kept from the delete keeps its index rows', async () => {
-    await standing(letter, ada, 'pages', 'number');
+    await standing(letter, 'pages', 'number');
     const binder = await systemDb.insert(binders, { title: 'a binder' });
     const byId = await db.insert(entries, { form: letter, fields: { pages: 1 } });
     await db.insert(entries, { form: letter, folder: 'out', fields: { pages: 2 } });
@@ -426,7 +545,7 @@ describe('a table whose JSON column declares a property index', () => {
   });
 
   test('a rolled-back transaction leaves neither the row nor an index row', async () => {
-    await standing(letter, ada, 'pages', 'number');
+    await standing(letter, 'pages', 'number');
 
     await expect(
       db.runTransaction(async () => {
@@ -440,7 +559,7 @@ describe('a table whose JSON column declares a property index', () => {
   });
 
   test('a row the system writes for a person carries that person on its index rows, whoever is acting', async () => {
-    await standing(letter, ben, 'pages', 'number');
+    await standing(letter, 'pages', 'number');
     actAs(ada);
 
     const bens = await systemDb.insert(entries, { owner: ben, form: letter, fields: { pages: 6 } });
@@ -449,9 +568,9 @@ describe('a table whose JSON column declares a property index', () => {
   });
 
   test('what an index row holds: a text folded and cut, a number, a day as its midnight, and no value for what does not fit its type', async () => {
-    await standing(letter, ada, 'title', 'text');
-    await standing(letter, ada, 'pages', 'number');
-    await standing(letter, ada, 'due', 'time');
+    await standing(letter, 'title', 'text');
+    await standing(letter, 'pages', 'number');
+    await standing(letter, 'due', 'time');
     const heldFor = async (fields: { [property: string]: unknown }) =>
       await heldBy((await db.insert(entries, { form: letter, fields })).id);
 
@@ -487,8 +606,8 @@ describe('a table whose JSON column declares a property index', () => {
   });
 
   test('an update that names an included column rewrites its copy; one that names the form makes the index rows of the row those of its new form', async () => {
-    await standing(letter, ada, 'pages', 'number');
-    await standing(receipt, ada, 'total', 'number');
+    await standing(letter, 'pages', 'number');
+    await standing(receipt, 'total', 'number');
     const row = await db.insert(entries, { form: letter, folder: 'in', fields: { pages: 1, total: 20 } });
 
     await db.update(entries, { id: row.id, folder: 'out' });
@@ -536,26 +655,29 @@ describe('a table whose JSON column declares a property index', () => {
 
     const states = async () =>
       (await systemDb.query(properties, {}))
-        .map((property: any) => [property.owner, property.kind, property.property, property.state])
+        .map((property: any) => [property.kind, property.property, property.state])
         .sort();
 
-    test('add as a person indexes the property for that person; with nobody acting and no owner named it is refused in the words of the kind', async () => {
-      const propertyIndex = new PropertyIndex(entries, 'fields', systemDb);
+    test('add names no owner and asks nobody: with nobody acting, one add indexes the property for every person’s rows of the kind, each index row carrying its own row’s person', async () => {
+      const adas = await db.insert(entries, { form: letter, fields: { pages: 1 } });
       actAs(ben);
-      await propertyIndex.add({ kind: letter, property: 'pages', type: 'number' });
-      await propertyIndex.settled();
-      expect(await states()).toEqual([[ben, letter, 'pages', 'standing']]);
+      const bens = await db.insert(entries, { form: letter, fields: { pages: 2 } });
 
       actAs(undefined);
-      await expect(propertyIndex.add({ kind: letter, property: 'due', type: 'time' })).rejects.toThrow(
-        'Nobody is acting for an owned write'
-      );
-      await propertyIndex.add({ kind: letter, property: 'due', type: 'time', owner: { owner: ada } });
+      const propertyIndex = new PropertyIndex(entries, 'fields', systemDb);
+      await propertyIndex.add({ kind: letter, property: 'pages', type: 'number' });
       await propertyIndex.settled();
-      expect(await states()).toEqual([
-        [ada, letter, 'due', 'standing'],
-        [ben, letter, 'pages', 'standing'],
-      ]);
+
+      expect(await states()).toEqual([[letter, 'pages', 'standing']]);
+      expect(await heldBy(adas.id)).toEqual([['pages', 1]]);
+      expect(await heldBy(bens.id)).toEqual([['pages', 2]]);
+      const whose = (await systemDb.query(index, {})).map((indexRow: any) => [indexRow.rowId, indexRow.owner]);
+      expect(whose.sort()).toEqual(
+        [
+          [adas.id, ada],
+          [bens.id, ben],
+        ].sort()
+      );
     });
 
     test('the same property added again is nothing new; with another type it is refused by name; removed, it leaves no index row and no row of its own', async () => {
@@ -564,7 +686,7 @@ describe('a table whose JSON column declares a property index', () => {
       await propertyIndex.add({ kind: letter, property: 'pages', type: 'number' });
       await propertyIndex.add({ kind: letter, property: 'pages', type: 'number' });
       await propertyIndex.settled();
-      expect(await states()).toEqual([[ada, letter, 'pages', 'standing']]);
+      expect(await states()).toEqual([[letter, 'pages', 'standing']]);
       expect(await heldBy(row.id)).toEqual([['pages', 3]]);
 
       await expect(propertyIndex.add({ kind: letter, property: 'pages', type: 'text' })).rejects.toThrow(
@@ -590,7 +712,7 @@ describe('a table whose JSON column declares a property index', () => {
       expect(await systemDb.query(index, {})).toEqual([]);
 
       // The fill's first window and its batch.
-      const first = (await internals.fillWindow(property.id, undefined))!;
+      const first = (await internals.window(property.id, 'building', undefined))!;
       expect(first).toHaveLength(2);
       expect(await internals.fillBatch(property.id, first)).toBe(true);
 
@@ -604,7 +726,7 @@ describe('a table whose JSON column declares a property index', () => {
       expect(await heldBy(added.id)).toEqual([['pages', 30]]);
 
       // A row deleted after the next window was read and before its batch runs.
-      const second = (await internals.fillWindow(property.id, first[first.length - 1]))!;
+      const second = (await internals.window(property.id, 'building', first[first.length - 1]))!;
       expect(second.length).toBeGreaterThan(0);
       await db.delete(entries, { id: second[0] });
       expect(await internals.fillBatch(property.id, second)).toBe(true);
@@ -612,11 +734,11 @@ describe('a table whose JSON column declares a property index', () => {
 
       // The fill itself, whole, as it would have run.
       await held[0]();
-      expect(await states()).toEqual([[ada, letter, 'pages', 'standing']]);
+      expect(await states()).toEqual([[letter, 'pages', 'standing']]);
       await expectEachRowItsIndexRow();
     });
 
-    test('an add during a removal leaves each row exactly its index row: the removal it overtook stops at its next batch', async () => {
+    test('an add during a removal leaves each row exactly its index row: the removal it overtook stops at its next window and at its next batch', async () => {
       await lettersOf([1, 2, 3]);
       const { propertyIndex, internals, held } = heldIndex();
       internals.windowRows = 1;
@@ -625,19 +747,23 @@ describe('a table whose JSON column declares a property index', () => {
       const [property] = await systemDb.query(properties, {});
       await expectEachRowItsIndexRow();
 
-      // The removal waits in `held`; its first batch, as it would have run, removes one index row.
+      // The removal waits in `held`; its first window and batch, as they would have run, remove one row's index row.
       await propertyIndex.remove({ kind: letter, property: 'pages' });
-      expect(await internals.removeBatch(property.id)).toBe(true);
+      const first = (await internals.window(property.id, 'removing', undefined))!;
+      expect(first).toHaveLength(1);
+      expect(await internals.removeBatch(property.id, first)).toBe(true);
       expect(await systemDb.query(index, {})).toHaveLength(2);
 
       // The add overtakes it, and its fill runs whole.
       await propertyIndex.add({ kind: letter, property: 'pages', type: 'number' });
       await held.pop()!();
 
-      // The removal's next batch reads the property's row and stops; so does the removal itself.
-      expect(await internals.removeBatch(property.id)).toBeUndefined();
+      // The removal reads the property's row at its next window and stops; so does a batch whose
+      // window it had read already, and the removal itself.
+      expect(await internals.window(property.id, 'removing', first[0])).toBeUndefined();
+      expect(await internals.removeBatch(property.id, first)).toBe(false);
       await held.shift()!();
-      expect(await states()).toEqual([[ada, letter, 'pages', 'standing']]);
+      expect(await states()).toEqual([[letter, 'pages', 'standing']]);
       await expectEachRowItsIndexRow();
     });
 
@@ -647,7 +773,7 @@ describe('a table whose JSON column declares a property index', () => {
       stopped.internals.windowRows = 2;
       await stopped.propertyIndex.add({ kind: letter, property: 'pages', type: 'number' });
       const [property] = await systemDb.query(properties, {});
-      const first = (await stopped.internals.fillWindow(property.id, undefined))!;
+      const first = (await stopped.internals.window(property.id, 'building', undefined))!;
       await stopped.internals.fillBatch(property.id, first);
       // The server stops here: the rest of this fill never runs.
       expect(await systemDb.query(index, {})).toHaveLength(2);
@@ -658,9 +784,126 @@ describe('a table whose JSON column declares a property index', () => {
       await started.resume();
       await started.settled();
 
-      expect(await states()).toEqual([[ada, letter, 'pages', 'standing']]);
+      expect(await states()).toEqual([[letter, 'pages', 'standing']]);
       await expectEachRowItsIndexRow();
       expect(scene.told).toEqual([[property.id, 'standing']]);
+    });
+  });
+
+  describe('a table whose rows belong to a record that several people read', () => {
+    let adasShelf: Reference<Shelf>;
+    let bensShelf: Reference<Shelf>;
+    let novel: Reference<Genre>;
+    let atlas: Reference<Genre>;
+
+    /** A property that is indexed for a genre's books and stands, written as the library's own code writes it. */
+    const standingFor = async (genre: Reference<Genre>, property: string, propertyType: PropertyIndexType) =>
+      await systemDb.insert(bookProperties, { kind: genre._id, property, propertyType, state: 'standing' });
+
+    /** Which properties are indexed, as the properties table holds them: the genre and the property. */
+    const registered = async () =>
+      (await systemDb.query(bookProperties, {})).map((property: any) => [property.kind, property.property]).sort();
+
+    /** The books' index rows as the system reads them: the row, the property, and the record each is under. */
+    const indexRows = async (): Promise<{ rowId: string; property: string; shelf: string; shelfTable: string }[]> =>
+      (await systemDb.query(bookIndex, {})).map((indexRow: any) => ({
+        rowId: indexRow.rowId,
+        property: indexRow.property,
+        shelf: indexRow.shelf?._id,
+        shelfTable: indexRow.shelfTable,
+      }));
+
+    beforeEach(async () => {
+      await emptied(bookTables);
+      const shelfOf = async (person: string) => {
+        const shelf = await systemDb.insert(shelves, { title: `the shelf of ${person}` });
+        await systemDb.insert(shelfGrants, { shelf: shelf.id, reader: person });
+        return new Reference<Shelf>(SHELVES, shelf.id);
+      };
+      const genreOf = async (name: string) =>
+        new Reference<Genre>(GENRES, (await systemDb.insert(genres, { name })).id);
+      adasShelf = ownShelves[ada] = await shelfOf(ada);
+      bensShelf = ownShelves[ben] = await shelfOf(ben);
+      novel = await genreOf('novel');
+      atlas = await genreOf('atlas');
+    });
+
+    test('a row one person adds inside another’s record carries that record on its index rows, and never the one a default would give its writer', async () => {
+      await standingFor(novel, 'pages', 'number');
+      actAs(ben);
+
+      const bensInAdas = await db.insert(books, { shelf: adasShelf, genre: novel, facts: { pages: 7 } });
+
+      expect(await indexRows()).toEqual([
+        { rowId: bensInAdas.id, property: 'pages', shelf: adasShelf._id, shelfTable: SHELVES },
+      ]);
+    });
+
+    test('a row moved to another record has its index rows under the new record and none under the old', async () => {
+      await standingFor(novel, 'pages', 'number');
+      await standingFor(novel, 'title', 'text');
+      const book = await db.insert(books, { genre: novel, facts: { pages: 7, title: 'a title' } });
+      expect((await indexRows()).map((indexRow) => indexRow.shelf)).toEqual([adasShelf._id, adasShelf._id]);
+
+      // Ada reads her own shelf by its grant, so her update reaches the row.
+      expect(await db.update(books, { id: book.id, shelf: bensShelf })).toBe(1);
+
+      expect((await indexRows()).map((indexRow) => [indexRow.rowId, indexRow.shelf, indexRow.shelfTable])).toEqual([
+        [book.id, bensShelf._id, SHELVES],
+        [book.id, bensShelf._id, SHELVES],
+      ]);
+    });
+
+    test('a kind’s row deleted takes the properties indexed for that kind with it, in the same commit, and nothing else: another kind’s stay, and so do the index rows of its rows', async () => {
+      await standingFor(novel, 'pages', 'number');
+      await standingFor(atlas, 'pages', 'number');
+      const book = await systemDb.insert(books, { shelf: adasShelf, genre: novel, facts: { pages: 7 } });
+      const bothKinds = [
+        [atlas._id, 'pages'],
+        [novel._id, 'pages'],
+      ].sort();
+
+      // Turned back with its caller's transaction, the kind and its properties both stand.
+      await expect(
+        systemDb.runTransaction(async () => {
+          await systemDb.delete(genres, { id: novel._id });
+          throw new Error('the caller turns back');
+        })
+      ).rejects.toThrow('the caller turns back');
+      expect(await registered()).toEqual(bothKinds);
+
+      expect(await systemDb.delete(genres, { id: novel._id })).toBe(1);
+
+      expect(await registered()).toEqual([[atlas._id, 'pages']]);
+      expect((await indexRows()).map((indexRow) => [indexRow.rowId, indexRow.property])).toEqual([[book.id, 'pages']]);
+    });
+
+    test('remove walks the kind’s rows a window at a time and leaves no index row of the property in any record, and no row of its own; the index rows of another property stay', async () => {
+      const inShelf = async (shelf: Reference<Shelf>, pages: number) =>
+        await systemDb.insert(books, { shelf, genre: novel, facts: { pages, title: `of ${pages} pages` } });
+      for (const pages of [1, 2, 3]) {
+        await inShelf(adasShelf, pages);
+      }
+      for (const pages of [4, 5]) {
+        await inShelf(bensShelf, pages);
+      }
+      const propertyIndex = new PropertyIndex(books, 'facts', systemDb);
+      (propertyIndex as unknown as PropertyIndexInternals).windowRows = 2;
+      await propertyIndex.add({ kind: novel._id, property: 'pages', type: 'number' });
+      await propertyIndex.settled();
+      await propertyIndex.add({ kind: novel._id, property: 'title', type: 'text' });
+      await propertyIndex.settled();
+      // One add of each served both people's books: five rows, two index rows each.
+      expect(await indexRows()).toHaveLength(10);
+
+      await propertyIndex.remove({ kind: novel._id, property: 'pages' });
+      await propertyIndex.settled();
+
+      const left = await indexRows();
+      expect(left.map((indexRow) => indexRow.property)).toEqual(['title', 'title', 'title', 'title', 'title']);
+      expect(left.filter((indexRow) => indexRow.shelf === adasShelf._id)).toHaveLength(3);
+      expect(left.filter((indexRow) => indexRow.shelf === bensShelf._id)).toHaveLength(2);
+      expect(await registered()).toEqual([[novel._id, 'title']]);
     });
   });
 });

@@ -8,24 +8,20 @@ import { PropertyIndexType } from './PropertyIndexDeclaration';
 import { IndexedProperty, PropertyIndexRow, PropertyIndexSchema, PropertyIndexShape } from './PropertyIndexSchema';
 import { PropertyIndexMaintenance } from './PropertyIndexMaintenance';
 
-/** Whose rows a property is indexed for: a value for each column of the kind, by the properties table's property. */
-export type PropertyIndexOwner = { [kindColumnPropertyName: string]: unknown };
-
 /** A property of a kind's rows, as `PropertyIndex.add` and `remove` are told it. */
 export type PropertyIndexProperty = {
   /** The kind whose rows hold the property, as the kind's column stores it. Left out where the declaration names no kind. */
   kind?: string;
   /** The property's name inside the JSON. */
   property: string;
-  /**
-   * Whose rows. Left out, the kind's own default says whose (a scoped kind's is the session's
-   * user); code that runs as the system, with nobody in its session, names the owner.
-   */
-  owner?: PropertyIndexOwner;
 };
 
 /**
  * Which properties of a declaring column (`ColumnOptions.propertyIndex`) have index rows.
+ *
+ * A property is indexed for its kind AS A WHOLE: for every row of that kind, whoever it belongs
+ * to. This class asks nobody who may say so. The properties table has no auth block, so only
+ * server code reaches `add` and `remove`, and the service that calls them says who may.
  *
  * - `add` says a property of a kind's rows is one that reads will ask by. Its index rows are then
  *   kept with every write (`PropertyIndexMaintenance`), and a FILL writes them for the rows that
@@ -33,11 +29,16 @@ export type PropertyIndexProperty = {
  * - `remove` says no read asks by it any more: its index rows are removed, then the property.
  *
  * Each writes one row of the properties table in the caller's transaction and starts its work
- * after that transaction's commit, without waiting for it. The work runs in batches, each one
- * transaction that first reads the property's row, so an `add` during a removal (or a `remove`
- * during a fill) stops the work it overtakes at its next batch. It keeps no saved place: a fill
- * writes only what differs, so it is safe to run again from the first row, and `resume` (run at a
- * server's start, `Db.init`) starts again whatever a stopped server left unfinished.
+ * after that transaction's commit, without waiting for it. Both works WALK the rows of the kind,
+ * a window at a time, through the declaring table's index led by the kind's column. Each batch is
+ * one transaction that first reads the property's row, so an `add` during a removal (or a
+ * `remove` during a fill) stops the work it overtakes at its next batch. Neither keeps a saved
+ * place: a fill writes only what differs and a removal removes only what stands, so each is safe
+ * to run again from the first row, and `resume` (run at a server's start, `Db.init`) starts again
+ * whatever a stopped server left unfinished.
+ *
+ * A property also leaves, with no walk, when the row that is its kind is deleted (`Db.delete`,
+ * where the kind's column is a reference): the index rows it had stay with their rows.
  *
  * The two tables have no auth block, so this class writes through a SYSTEM Db. `propertiesTable()`
  * is what a table watcher that wants to hear a fill's end declares itself on: the end is one
@@ -104,11 +105,12 @@ export class PropertyIndex {
       );
     }
 
-    const draft = await this.draftOf(property);
-    const standing = await this.find(draft);
+    const kind = this.kindOf(property);
+    const standing = await this.find(kind, property.property);
     if (!standing) {
       const added = await this.db.insert(this.shape.propertiesTable as Table<any>, {
-        ...draft,
+        kind,
+        property: property.property,
         propertyType: property.type,
         state: 'building',
       });
@@ -135,7 +137,7 @@ export class PropertyIndex {
 
   /** Stop indexing a property of a kind's rows. A property nobody added is nothing. */
   async remove(property: PropertyIndexProperty): Promise<void> {
-    const standing = await this.find(await this.draftOf(property));
+    const standing = await this.find(this.kindOf(property), property.property);
     if (!standing) {
       return;
     }
@@ -204,11 +206,11 @@ export class PropertyIndex {
     );
   }
 
-  /** The fill of one property: every row of its kind and owner, a window at a time, then the property stands. */
+  /** The fill of one property: every row of its kind, a window at a time, then the property stands. */
   private async fill(propertyId: string): Promise<void> {
     let after: string | undefined;
     for (;;) {
-      const rowIds = await this.fillWindow(propertyId, after);
+      const rowIds = await this.window(propertyId, 'building', after);
       if (!rowIds) {
         return;
       }
@@ -232,21 +234,23 @@ export class PropertyIndex {
   }
 
   /**
-   * The ids of the next rows of the property's kind and owner after `after`, by id; undefined when
-   * the property no longer says it is building.
+   * One window of a walk of the property's kind: the ids of the next rows of that kind after
+   * `after`, by id, whoever they belong to; undefined when the property no longer says `state`
+   * (the work that walks was overtaken, or the property is gone).
    */
-  private async fillWindow(propertyId: string, after: string | undefined): Promise<string[] | undefined> {
+  private async window(
+    propertyId: string,
+    state: 'building' | 'removing',
+    after: string | undefined
+  ): Promise<string[] | undefined> {
     const property = await this.byId(propertyId);
-    if (property?.state !== 'building') {
+    if (property?.state !== state) {
       return undefined;
     }
 
     const qb = new QueryBuilder<any>(this.table.name);
     if (this.shape.kind !== undefined) {
       qb.condition({ field: this.shape.kind, operator: '=', value: this.kindAsItsColumnHoldsIt(property.kind) });
-    }
-    for (const { derived, base } of this.shape.scoping) {
-      qb.condition({ field: base, operator: '=', value: await this.stored(derived, (property as any)[derived]) });
     }
     if (after !== undefined) {
       qb.condition({ field: 'id', operator: '>', value: after });
@@ -274,16 +278,25 @@ export class PropertyIndex {
     });
   }
 
-  /** The removal of one property: its index rows, a window at a time, then its own row. */
+  /**
+   * The removal of one property: a walk of the rows of its kind, as the fill walks them, that
+   * removes each window's index rows of the property, and last the property's own row.
+   */
   private async removal(propertyId: string): Promise<void> {
+    let after: string | undefined;
     for (;;) {
-      const removed = await this.removeBatch(propertyId);
-      if (removed === undefined) {
+      const rowIds = await this.window(propertyId, 'removing', after);
+      if (!rowIds) {
         return;
       }
-      if (!removed) {
+      if (rowIds.length === 0) {
         break;
       }
+
+      if (!(await this.removeBatch(propertyId, rowIds))) {
+        return;
+      }
+      after = rowIds[rowIds.length - 1];
     }
 
     await this.db.runTransaction(async () => {
@@ -302,37 +315,22 @@ export class PropertyIndex {
   }
 
   /**
-   * One batch of a removal, in one transaction that reads the property's row first: true when it
-   * removed index rows, false when none is left, undefined when the property no longer says it is
-   * being removed (an `add` overtook the removal).
+   * One batch of a removal, in one transaction that reads the property's row first: the index
+   * rows of the property that the rows of one window hold, removed by the row. False when the
+   * property no longer says it is being removed (an `add` overtook the removal).
    */
-  private async removeBatch(propertyId: string): Promise<boolean | undefined> {
+  private async removeBatch(propertyId: string, rowIds: string[]): Promise<boolean> {
     return await this.db.runTransaction(async () => {
       const property = await this.byId(propertyId);
       if (property?.state !== 'removing') {
-        return undefined;
-      }
-
-      const indexTable = this.shape.indexTable;
-      const qb = new QueryBuilder<any>(indexTable.name)
-        .condition({ field: 'kind', operator: '=', value: property.kind })
-        .condition({ field: 'property', operator: '=', value: property.property });
-      for (const { derived } of this.shape.scoping) {
-        qb.condition({ field: derived, operator: '=', value: await this.stored(derived, (property as any)[derived]) });
-      }
-      qb.select({ fields: ['id'] }).paginate({ start: 0, end: this.windowRows });
-      const ids = (await this.db.query(indexTable as Table<any>, qb)).map((indexRow: { id: string }) => indexRow.id);
-      if (ids.length === 0) {
         return false;
       }
 
       await this.db.deleteDerivedRows(
-        indexTable,
-        new QueryBuilder<PropertyIndexRow>(indexTable.name).condition({
-          field: 'id',
-          operator: 'IN',
-          value: ids as any,
-        })
+        this.shape.indexTable,
+        new QueryBuilder<PropertyIndexRow>(this.shape.indexTable.name)
+          .condition({ field: 'rowId', operator: 'IN', value: rowIds as any })
+          .condition({ field: 'property', operator: '=', value: property.property })
       );
       return true;
     });
@@ -343,11 +341,8 @@ export class PropertyIndex {
     await this.db.runAfterCommit(async () => work());
   }
 
-  /**
-   * What `add` and `remove` are told, as a row of the properties table would hold it: the kind,
-   * the property, and whose rows, which the kind's own default says where the caller names nobody.
-   */
-  private async draftOf(property: PropertyIndexProperty): Promise<any> {
+  /** The kind `add` and `remove` are told, as a row of the properties table holds it; refused where it does not fit the declaration. */
+  private kindOf(property: PropertyIndexProperty): string {
     if (this.shape.kind !== undefined && !property.kind) {
       throw new Error(
         `${this.named(property)} names no kind, and the declaration reads a row's kind from '${this.shape.kind}'`
@@ -357,37 +352,19 @@ export class PropertyIndex {
       throw new Error(`${this.named(property)} names a kind, and the declaration names none`);
     }
 
-    const draft: any = {
-      ...(property.owner ?? {}),
-      kind: property.kind ?? PropertyIndexSchema.NO_KIND,
-      property: property.property,
-    };
-    for (const { derived } of this.shape.scoping) {
-      const column = this.kindsColumn(derived);
-      if (typeof draft[derived] === 'undefined' && column.options?.defaultValue) {
-        draft[derived] = await column.options.defaultValue(this.shape.propertiesTable, draft);
-      }
-      const stored = await this.stored(derived, draft[derived]);
-      if (stored === undefined || stored === null || stored === '') {
-        throw new Error(
-          `${this.named(property)} names nobody for '${derived}', and the kind's own default names nobody`
-        );
-      }
-    }
-
-    return draft;
+    return property.kind ?? PropertyIndexSchema.NO_KIND;
   }
 
-  /** The row of the properties table for a kind, an owner and a property, whatever its state. */
-  private async find(draft: any): Promise<IndexedProperty | undefined> {
-    const qb = new QueryBuilder<any>(this.shape.propertiesTable.name)
-      .condition({ field: 'kind', operator: '=', value: draft.kind })
-      .condition({ field: 'property', operator: '=', value: draft.property });
-    for (const { derived } of this.shape.scoping) {
-      qb.condition({ field: derived, operator: '=', value: await this.stored(derived, draft[derived]) });
-    }
-
-    return (await this.db.query(this.shape.propertiesTable as Table<any>, qb))[0];
+  /** The row of the properties table for a kind and a property, whatever its state. */
+  private async find(kind: string, property: string): Promise<IndexedProperty | undefined> {
+    return (
+      await this.db.query(
+        this.shape.propertiesTable,
+        new QueryBuilder<IndexedProperty>(this.shape.propertiesTable.name)
+          .condition({ field: 'kind', operator: '=', value: kind })
+          .condition({ field: 'property', operator: '=', value: property })
+      )
+    )[0];
   }
 
   private async byId(propertyId: string): Promise<IndexedProperty | undefined> {
@@ -407,16 +384,6 @@ export class PropertyIndex {
   private kindAsItsColumnHoldsIt(kind: string): string | number {
     const column = (this.table.columns as any)[this.shape.kind as string] as Column<any, any>;
     return isInstanceOf(column, IntegerColumn) ? Number(kind) : kind;
-  }
-
-  /** A value of one of the kind's columns as that column stores it. */
-  private async stored(kindColumnPropertyName: string, fieldValue: unknown): Promise<unknown> {
-    const column = this.kindsColumn(kindColumnPropertyName);
-    return column.serialize ? await column.serialize(fieldValue) : fieldValue;
-  }
-
-  private kindsColumn(kindColumnPropertyName: string): Column<any, any> {
-    return (this.shape.propertiesTable.columns as any)[kindColumnPropertyName] as Column<any, any>;
   }
 
   private named(property: PropertyIndexProperty): string {
