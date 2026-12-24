@@ -62,8 +62,18 @@ export type PropertyIndexShape = {
    * its row: the index table's property, and the declaring table's property of the same stored name.
    */
   scoping: { derived: string; base: string }[];
-  /** The included columns: the declaring table's property, and the property of its copy on the index table. */
-  included: { base: string; copy: string }[];
+  /**
+   * The included columns: the declaring table's property, the property of its copy on the index
+   * table, and whether the read indexes store that copy largest first.
+   */
+  included: { base: string; copy: string; desc: boolean }[];
+  /**
+   * The index table's read indexes, by their names. Each is keyed by the columns of `scoping`, the
+   * kind, the property, the flag of no value, the three value columns, the included columns'
+   * copies and the row's id. `down` stores the value columns largest first; `up`, smallest first,
+   * is declared where the leading column of `scoping` is no reference (see `shapeFor`).
+   */
+  readIndexes: { down: string; up?: string };
 };
 
 /** A `ColumnOptions.propertyIndex` declaration the library refuses, at table load and at every use after. */
@@ -204,9 +214,11 @@ export class PropertyIndexSchema {
     };
     const columns = table.columns as { [prop: string]: Column<any, any> };
     const declaration = columns[columnPropertyName].options!.propertyIndex as PropertyIndexDeclaration;
-    const includedProps = (declaration.include ?? []).map((include) =>
-      typeof include === 'string' ? include : include.column
+    const includes = (declaration.include ?? []).map((include) =>
+      typeof include === 'string' ? { column: include, desc: false } : { column: include.column, desc: !!include.desc }
     );
+    const includedProps = includes.map((include) => include.column);
+    const kindsColumns = this.kindsColumns(declaration);
 
     if (declaration.kind !== undefined && !columns[declaration.kind]) {
       refuse(`the table declares no column '${declaration.kind}' to read a row's kind from`);
@@ -217,6 +229,9 @@ export class PropertyIndexSchema {
       }
       if (prop === 'id') {
         refuse(`the row's id is on every index row already and is not included`);
+      }
+      if (Object.keys(kindsColumns).some((kindsProp) => kindsColumns[kindsProp].name === columns[prop].name)) {
+        refuse(`'${prop}' is a column the handed 'columns' already give the index table and is not included`);
       }
     }
 
@@ -242,8 +257,8 @@ export class PropertyIndexSchema {
       refuse(`'${declaration.kind}' is of a class a row's kind cannot be read from (a text or a whole number can be)`);
     }
 
-    const copies: { base: string; copy: string; column: Column<any, any> }[] = [];
-    for (const prop of includedProps) {
+    const copies: { base: string; copy: string; desc: boolean; column: Column<any, any> }[] = [];
+    for (const { column: prop, desc } of includes) {
       const copyName = `row_${columns[prop].name}`;
       const copy = this.copyOf(columns[prop], copyName);
       if (!copy) {
@@ -251,14 +266,13 @@ export class PropertyIndexSchema {
           `'${prop}' is of a class an index row cannot copy (a text, a whole number, a float, a decimal, a truth value or a time can be)`
         );
       }
-      copies.push({ base: prop, copy: copyName, column: copy! });
+      copies.push({ base: prop, copy: copyName, desc, column: copy! });
     }
 
     const indexTableName = this.indexTableName(table, columnPropertyName);
     const propertiesTableName = this.propertiesTableName(table, columnPropertyName);
     const ownIndexColumns = this.ownIndexColumns(kindColumn, copies);
 
-    const kindsColumns = this.kindsColumns(declaration);
     const scoping: { derived: string; base: string }[] = [];
     for (const prop of Object.keys(kindsColumns)) {
       const column = kindsColumns[prop];
@@ -270,17 +284,18 @@ export class PropertyIndexSchema {
         );
       }
 
-      const base = getColumnPropertyName(table, column.name);
-      if (base) {
-        scoping.push({ derived: prop, base });
+      // A column the kind forces for every writer is left to that default, whatever the row's table holds.
+      if (column.options?.defaultValue && column.options.forceDefaultValue === true) {
         continue;
       }
 
-      if (!column.options?.defaultValue || column.options.forceDefaultValue !== true) {
+      const base = getColumnPropertyName(table, column.name);
+      if (!base) {
         refuse(
           `the kind's column '${prop}' ('${column.name}') has no column of the same stored name on the table to copy, and no default it forces for every writer`
         );
       }
+      scoping.push({ derived: prop, base: base as string });
     }
 
     // A property is indexed for its kind as a whole, so a fill walks the rows of one kind, whoever they belong to.
@@ -303,12 +318,53 @@ export class PropertyIndexSchema {
     const plain = (own: { [prop: string]: Column<any, any> }): any => withRecordColumns<any>(own);
     const ofTheKind = (own: { [prop: string]: Column<any, any> }): any =>
       declaration.columns ? declaration.columns(own) : plain(own);
+
+    // The read indexes (`PropertyIndexShape.readIndexes`): the copied columns that say whose a row
+    // is, the kind, the property, the flag, the three value columns, the included copies, the row.
+    // ONE OR TWO, told from the leading copied column. Where it is a reference, a row belongs to a
+    // record and a read lists records: a list of records is sorted by the database in either
+    // direction, so a second stored direction buys nothing there, and one is declared. Where it is
+    // a plain value, or there is none, a read walks one long range, which is read in order in its
+    // stored direction alone, so both are declared.
+    const readKey = [
+      ...scoping.map((copied) => copied.derived),
+      'kind',
+      'property',
+      'empty',
+      'textValue',
+      'numberValue',
+      'timeValue',
+      ...copies.map((copied) => copied.copy),
+      'rowId',
+    ];
+    const includedLargestFirst = copies.filter((copied) => copied.desc).map((copied) => copied.copy);
+    const leadColumn: any = scoping.length > 0 ? kindsColumns[scoping[0].derived] : undefined;
+    // A reference column, told by its members as the reverse-cascade edges tell one.
+    const leadIsAReference =
+      typeof leadColumn?.referenceTable === 'string' || typeof leadColumn?.dynamicRefTableColName === 'string';
+    const readIndexes: PropertyIndexShape['readIndexes'] = leadIsAReference
+      ? { down: `${indexTableName}_down` }
+      : { down: `${indexTableName}_down`, up: `${indexTableName}_up` };
+    const indexTableIndexes: any[] = [
+      { columns: ['rowId'], name: `${indexTableName}_row` },
+      {
+        columns: readKey,
+        name: readIndexes.down,
+        desc: ['textValue', 'numberValue', 'timeValue', ...includedLargestFirst],
+      },
+    ];
+    if (readIndexes.up) {
+      indexTableIndexes.push({
+        columns: readKey,
+        name: readIndexes.up,
+        ...(includedLargestFirst.length > 0 ? { desc: includedLargestFirst } : {}),
+      });
+    }
+
     return {
       column: columnPropertyName,
       declaration,
-      indexTable: this.derivedTable<PropertyIndexRow>(indexTableName, ofTheKind(ownIndexColumns), [
-        { columns: ['rowId'], name: `${indexTableName}_row` },
-      ]),
+      indexTable: this.derivedTable<PropertyIndexRow>(indexTableName, ofTheKind(ownIndexColumns), indexTableIndexes),
       propertiesTable: this.derivedTable<IndexedProperty>(
         propertiesTableName,
         plain(this.ownPropertiesColumns(kindColumn)),
@@ -316,7 +372,8 @@ export class PropertyIndexSchema {
       ),
       kind: declaration.kind,
       scoping,
-      included: copies.map(({ base, copy }) => ({ base, copy })),
+      included: copies.map(({ base, copy, desc }) => ({ base, copy, desc })),
+      readIndexes,
     };
   }
 
