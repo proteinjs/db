@@ -253,6 +253,74 @@ describe('a declared property index at the schema pass', () => {
     }
   });
 
+  test('a column of the kind that the kind forces for every writer is left to that default, also where the table holds one of its stored name: an index row does not copy it', () => {
+    const withRealmColumns = (columns: any) =>
+      Object.assign(
+        {
+          realm: new StringColumn('realm', { defaultValue: async () => 'the one realm', forceDefaultValue: true }, 36),
+        },
+        withOwnerColumns(columns)
+      );
+    const table = Object.assign(
+      noteTable(
+        withRealmColumns({
+          label: new StringColumn('label'),
+          body: new ObjectColumn('body', { propertyIndex: { kind: 'label', columns: withRealmColumns } }),
+        })
+      ),
+      { indexes: [{ columns: ['label'] }] }
+    ) as Table<any>;
+    const shape = withDeclaredTables([table], () => new PropertyIndexSchema().shapeOf(table, 'body'));
+
+    expect((shape.indexTable.columns as any).realm.options.forceDefaultValue).toBe(true);
+    expect(shape.scoping).toEqual([{ derived: 'owner', base: 'owner' }]);
+  });
+
+  test('the index table declares its read indexes, led by the column an index row copies: both stored directions where that column is a plain value, and one, largest first, where it is a reference', () => {
+    /** The read indexes of a shape, by name: loosely typed, so that the case reads what is declared and nothing else. */
+    const readIndexesOf = (declaringTable: Table<any>) => {
+      const shape: any = withDeclaredTables([declaringTable], () =>
+        new PropertyIndexSchema().shapeOf(declaringTable, 'body')
+      );
+      const declared = (name: string | undefined) =>
+        (shape.indexTable.indexes as any[]).filter((index) => index.name === name)[0];
+      return { shape, down: declared(shape.readIndexes?.down), up: declared(shape.readIndexes?.up) };
+    };
+
+    const owned = declaring({ kind: 'label', columns: withOwnerColumns, include: [{ column: 'title', desc: true }] });
+    const ofAPlainLead = readIndexesOf(owned);
+    const titleCopy = ofAPlainLead.shape.included[0].copy;
+    expect(ofAPlainLead.shape.readIndexes).toEqual({
+      down: `${owned.name}_body_index_down`,
+      up: `${owned.name}_body_index_up`,
+    });
+    expect(ofAPlainLead.down.columns[0]).toBe('owner');
+    expect(ofAPlainLead.down.columns.slice(-2)).toEqual([titleCopy, 'rowId']);
+    expect(ofAPlainLead.up.columns).toEqual(ofAPlainLead.down.columns);
+    expect(ofAPlainLead.down.desc).toEqual(['textValue', 'numberValue', 'timeValue', titleCopy]);
+    expect(ofAPlainLead.up.desc).toEqual([titleCopy]);
+
+    // A kind whose rows belong to a record: the column an index row copies is a reference.
+    const withFiledColumns = (columns: any) =>
+      Object.assign({ file: new ReferenceColumn('file', 'schema_test_file', false) }, withRecordColumns<any>(columns));
+    const filed = Object.assign(
+      noteTable(
+        withFiledColumns({
+          label: new StringColumn('label'),
+          body: new ObjectColumn('body', { propertyIndex: { kind: 'label', columns: withFiledColumns } }),
+        })
+      ),
+      { indexes: [{ columns: ['label'] }] }
+    ) as Table<any>;
+    const ofAReference = readIndexesOf(filed);
+    expect(ofAReference.shape.readIndexes).toEqual({ down: `${filed.name}_body_index_down` });
+    expect(ofAReference.down.columns[0]).toBe('file');
+    expect((ofAReference.shape.indexTable.indexes as any[]).map((index) => index.name)).toEqual([
+      `${filed.name}_body_index_row`,
+      `${filed.name}_body_index_down`,
+    ]);
+  });
+
   test.each<[string, () => Table<any>, RegExp]>([
     [
       'a kind that is no column of the table',
@@ -268,6 +336,11 @@ describe('a declared property index at the schema pass', () => {
       'the id of the row among the included columns',
       () => declaring({ kind: 'label', columns: withOwnerColumns, include: ['id'] }),
       /is on every index row already/,
+    ],
+    [
+      'an included column that the handed function already gives the index table',
+      () => declaring({ kind: 'label', columns: withOwnerColumns, include: ['owner'] }),
+      /'owner' is a column the handed 'columns' already give the index table/,
     ],
     [
       'an encrypted column on the table',
