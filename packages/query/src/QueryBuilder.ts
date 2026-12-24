@@ -451,6 +451,27 @@ export class QueryBuilder<T = any> {
   }
 
   /**
+   * Takes a condition that stands directly under this builder's root out of it, with its open
+   * place. A condition at the root is also a place the next group may take up (a group handed this
+   * builder takes the last one); a condition that has left is no longer one of them, so a group
+   * made after it takes up the condition that stands before it.
+   *
+   * @param nodeId the id of the condition's node in `graph`
+   */
+  removeRootCondition(nodeId: string): this {
+    if (
+      (this.graph.node(nodeId) as { type?: unknown } | undefined)?.type !== 'CONDITION' ||
+      !this.graph.hasEdge(this.rootId, nodeId)
+    ) {
+      throw new Error(`QueryBuilder: '${nodeId}' is no condition under this builder's root — nothing was removed`);
+    }
+
+    this.graph.removeNode(nodeId);
+    this.currentContextIds = this.currentContextIds.filter((id) => id !== nodeId);
+    return this;
+  }
+
+  /**
    * Shared normalization for caller-built conditions and transform-produced replacements
    * ({@link applyColumnTransforms}): empty IN sets become an empty-set condition (renders
    * `1=0`), undefined values fail loudly, and the case-sensitivity flag is stamped.
