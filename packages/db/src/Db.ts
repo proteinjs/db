@@ -124,6 +124,14 @@ export interface DbDriver {
    */
   runTransaction<T>(fn: (transaction: any) => Promise<T>, options?: TransactionOptions): Promise<T>;
   /**
+   * Run `fn` with one read-only snapshot of the database: every query handed that snapshot as its
+   * `transaction` (`runQuery`) reads the database as it stood at one moment. The driver ends the
+   * snapshot when `fn` settles, whether it resolved or threw. A read that sends several statements
+   * and must see one moment rides it (a read by a property, `PropertyIndexRead`). A driver whose
+   * backend has no such read leaves this undeclared: each statement then reads at its own moment.
+   */
+  runInReadSnapshot?<T>(fn: (snapshot: any) => Promise<T>): Promise<T>;
+  /**
    * The driver's per-operation deadline, in milliseconds: the longest one statement it runs may
    * take before the driver fails it — the bound the driver enforces, as configured. Not a whole
    * transaction's budget (a transaction the database aborts and the driver re-runs may take
@@ -172,6 +180,11 @@ export class Db<R extends Record = Record> implements DbService<R> {
   private auth = new TableAuth();
   private tableWatcherRunner = new TableWatcherRunner<R>();
   private transactionContextFactory: DefaultTransactionContextFactory;
+  /**
+   * The read-only snapshot this instance's reads ride outside a transaction: set on the instance
+   * that is made for the statements of one read ({@link inOneReadSnapshot}), and on no other.
+   */
+  private readSnapshot?: unknown;
   public serviceMetadata: Service['serviceMetadata'] = {
     auth: {
       canAccess: (methodName, args) => new TableServiceAuth().canAccess(methodName, args),
@@ -958,12 +971,43 @@ export class Db<R extends Record = Record> implements DbService<R> {
     }
 
     return await new PropertyIndexRead({
-      rows: (ofTable, ofQb, readOptions) => this.query(ofTable as Table<any>, ofQb as any, readOptions),
-      systemRows: (derivedTable, derivedQb) => this.newSystemDb().query(derivedTable, derivedQb as any),
-      systemRawRows: (ofTable, ofQb) => this.newSystemDb().queryAggregates(ofTable as Table<any>, ofQb as any),
       addColumnQueries: (ruledTable, ruledQb) => this.addColumnQueries(ruledTable as Table<any>, ruledQb as any),
       getTable: (tableName) => this.getTable(tableName),
+      inOneSnapshot: (read) =>
+        this.inOneReadSnapshot((reader) =>
+          read({
+            rows: (ofTable, ofQb, readOptions) => reader.query(ofTable as Table<any>, ofQb as any, readOptions),
+            systemRows: (derivedTable, derivedQb) => reader.newSystemDb().query(derivedTable, derivedQb as any),
+            systemRawRows: (ofTable, ofQb) => reader.newSystemDb().queryAggregates(ofTable as Table<any>, ofQb as any),
+          })
+        ),
     }).rows<T>(table, qb, options, oneRow);
+  }
+
+  /**
+   * Runs `read` so that the statements it sends through the Db it is handed see the database at
+   * one moment. Outside a transaction, on a driver that gives a read-only snapshot
+   * (`DbDriver.runInReadSnapshot`), that Db is a fresh instance of this one whose reads ride one
+   * snapshot, as do the reads of the system instances it makes; the driver ends the snapshot when
+   * `read` settles. Inside a transaction the statements ride it, as every read does, and no
+   * snapshot is opened; on a driver that gives none, each statement reads at its own moment, as
+   * before. Only reads ride the snapshot: a write is never handed it.
+   */
+  private async inOneReadSnapshot<V>(read: (reader: Db<R>) => Promise<V>): Promise<V> {
+    const driver = this.dbDriver;
+    if (
+      !driver.runInReadSnapshot ||
+      this.readSnapshot !== undefined ||
+      this.transactionContextFactory.getTransactionContext().currentTransaction
+    ) {
+      return await read(this);
+    }
+
+    return await driver.runInReadSnapshot(async (snapshot) => {
+      const reader = new Db<R>(this.dbDriver, this.getTable, this.transactionContextFactory, this.runAsSystem);
+      reader.readSnapshot = snapshot;
+      return await read(reader);
+    });
   }
 
   private async _query<T extends R>(table: Table<T>, qb: QueryBuilder, options?: HeldQueryOptions<T>): Promise<T[]> {
@@ -973,7 +1017,7 @@ export class Db<R extends Record = Record> implements DbService<R> {
 
     const generateQuery = (config: DbDriverQueryStatementConfig) =>
       qb.toSql(this.statementConfigFactory.getStatementConfig(config));
-    const serializedRecords = await this.dbDriver.runQuery(generateQuery, this.transactionForDriver());
+    const serializedRecords = await this.dbDriver.runQuery(generateQuery, this.readerForDriver());
     // One pass over the result set — synchronous when no row needs an await (see
     // `RecordSerializer.deserializeAll`): no promise per row, no yield of the loop between rows.
     const records = await new RecordSerializer<T>(table).deserializeAll(serializedRecords);
@@ -1096,7 +1140,7 @@ export class Db<R extends Record = Record> implements DbService<R> {
     await this.addColumnQueries(table, qb);
     const generateQuery = (config: DbDriverQueryStatementConfig) =>
       qb.toSql(this.statementConfigFactory.getStatementConfig(config));
-    const result = await this.dbDriver.runQuery(generateQuery, this.transactionForDriver());
+    const result = await this.dbDriver.runQuery(generateQuery, this.readerForDriver());
     return result[0]['count'];
   }
 
@@ -1127,7 +1171,7 @@ export class Db<R extends Record = Record> implements DbService<R> {
     await this.addColumnQueries(table, qb);
     const generateQuery = (config: DbDriverQueryStatementConfig) =>
       qb.toSql(this.statementConfigFactory.getStatementConfig(config));
-    return await this.dbDriver.runQuery(generateQuery, this.transactionForDriver());
+    return await this.dbDriver.runQuery(generateQuery, this.readerForDriver());
   }
 
   /**
@@ -1482,7 +1526,10 @@ export class Db<R extends Record = Record> implements DbService<R> {
    * transaction.
    */
   private newSystemDb(): Db<any> {
-    return new Db<any>(this.dbDriver, this.getTable, this.transactionContextFactory, true);
+    const systemDb = new Db<any>(this.dbDriver, this.getTable, this.transactionContextFactory, true);
+    // The statements of one read see one moment: the system's among them ride this instance's snapshot.
+    systemDb.readSnapshot = this.readSnapshot;
+    return systemDb;
   }
 
   /**
@@ -1572,6 +1619,16 @@ export class Db<R extends Record = Record> implements DbService<R> {
     }
 
     return context.currentTransaction;
+  }
+
+  /**
+   * What a read hands the driver as its transaction: the ambient transaction, as every driver call
+   * does ({@link transactionForDriver}); outside one, this instance's read-only snapshot, where it
+   * was made for the statements of one read ({@link inOneReadSnapshot}); else nothing, and the
+   * driver reads on the database's own handle.
+   */
+  private readerForDriver(): any {
+    return this.transactionForDriver() ?? this.readSnapshot;
   }
 
   /**

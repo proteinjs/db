@@ -54,8 +54,8 @@ export class PropertyIndexNotStandingError extends PropertyReadRefusedError {
   }
 }
 
-/** What a read by a property is handed of the `Db` that runs it. */
-export type PropertyIndexReadRuntime = {
+/** What sends the statements of one read by a property, through the `Db` that runs it. */
+export type PropertyIndexReadStatements = {
   /** The caller's own read of a table's rows, with that table's column queries and the caller's read options. */
   rows: (table: Table<any>, qb: QueryBuilder<any>, options?: any) => Promise<any[]>;
   /** A read of a table the library made, as the system, on the caller's transaction context. */
@@ -65,10 +65,20 @@ export type PropertyIndexReadRuntime = {
    * context, with no record made of a row: each row by its columns' stored names.
    */
   systemRawRows: (table: Table<any>, qb: QueryBuilder<any>) => Promise<{ [storedName: string]: unknown }[]>;
+};
+
+/** What a read by a property is handed of the `Db` that runs it. */
+export type PropertyIndexReadRuntime = {
   /** A table's own column queries, added to a builder as the caller. */
   addColumnQueries: (table: Table<any>, qb: QueryBuilder<any>) => Promise<void>;
   /** A table by its name, as the `Db` finds it. */
   getTable: (tableName: string) => Table<any>;
+  /**
+   * Runs `read` with what sends its statements, so that they see the database at one moment: one
+   * read-only snapshot where the driver gives one and the caller holds no transaction, ended when
+   * `read` settles; the caller's transaction inside one.
+   */
+  inOneSnapshot: <V>(read: (send: PropertyIndexReadStatements) => Promise<V>) => Promise<V>;
 };
 
 /** One part of the order a read's index rows are read in, in the index table's own terms. */
@@ -130,6 +140,11 @@ type Ruled = {
  * 4. the rows of those ids through the caller's own read of the table, so the table's auth block,
  *    every column's query and the caller's read options stand on every row answered.
  *
+ * THE STATEMENTS OF ONE READ SEE THE DATABASE AT ONE MOMENT: outside a transaction they ride one
+ * read-only snapshot, where the driver gives one (`DbDriver.runInReadSnapshot`), which is opened
+ * before the first of them and ended after the last, or when the read throws; inside a caller's
+ * transaction they ride it. A read that is refused or answered before any statement opens none.
+ *
  * ONE PROPERTY'S RANGE IS WALKED, AND EVERY OTHER IS TESTED BY THE ROW. The property the read
  * walks is the one its sort names; else the first condition under the root's AND that is an
  * equals; else the first condition there. A condition on another property, and a group of OR
@@ -184,11 +199,24 @@ export class PropertyIndexRead {
       return [];
     }
 
+    // From here on statements are sent: all of them see the database at one moment.
+    return await this.runtime.inOneSnapshot((send) => this.answered<T>(table, plan, indexQb, rule, options, send));
+  }
+
+  /** The statements of a planned read, in their order, and the rows they answer. */
+  private async answered<T>(
+    table: Table<any>,
+    plan: Plan,
+    indexQb: QueryBuilder<any>,
+    rule: Ruled,
+    options: any,
+    send: PropertyIndexReadStatements
+  ): Promise<T[]> {
     // Every property the read names, each as an index row of it holds what the caller asks: the
     // property the read walks on the statement itself, each other one and each group of OR as a
     // test by the row. A refusal that needs a property's type is thrown here, before the rule's
     // query is asked.
-    const types = await this.registeredTypes(plan);
+    const types = await this.registeredTypes(plan, send);
     const typed = (property: string): TypedProperty => ({ property, type: types[property] });
     const ofProperty = (property: string, conditions: any[]) => [
       { field: 'property', operator: '=', value: property },
@@ -204,7 +232,7 @@ export class PropertyIndexRead {
         },
       ]),
     ];
-    if (!(await this.askedFirst(plan, indexQb, rule))) {
+    if (!(await this.askedFirst(plan, indexQb, rule, send))) {
       return [];
     }
     // After the rule's query is answered: a test by the row carries the values that then lead the statement.
@@ -217,10 +245,10 @@ export class PropertyIndexRead {
     let placeId: string | undefined;
     for (;;) {
       indexQb.paginate({ start: 0, end: limit });
-      const indexRows: PropertyIndexRow[] = await this.runtime.systemRows(plan.shape.indexTable, indexQb);
+      const indexRows: PropertyIndexRow[] = await send.systemRows(plan.shape.indexTable, indexQb);
       const ids = indexRows.map((indexRow) => indexRow.rowId);
       if (ids.length > 0) {
-        const rows: any[] = await this.runtime.rows(
+        const rows: any[] = await send.rows(
           table,
           new QueryBuilder<any>(table.name).condition({ field: 'id', operator: 'IN', value: ids }),
           options
@@ -756,7 +784,12 @@ export class PropertyIndexRead {
    * 3. the caller's own conditions on that column leave the index builder, with their open
    *    places: the answer holds them.
    */
-  private async askedFirst(plan: Plan, indexQb: QueryBuilder<any>, rule: Ruled): Promise<boolean> {
+  private async askedFirst(
+    plan: Plan,
+    indexQb: QueryBuilder<any>,
+    rule: Ruled,
+    send: PropertyIndexReadStatements
+  ): Promise<boolean> {
     if (rule.query === undefined) {
       return true;
     }
@@ -775,7 +808,7 @@ export class PropertyIndexRead {
     const ruleTable = this.runtime.getTable(ruleQb.tableName);
     const storedName: string = (ruleTable.columns as any)[selected].name;
     const answered: unknown[] = [];
-    for (const row of await this.runtime.systemRawRows(ruleTable, ruleQb)) {
+    for (const row of await send.systemRawRows(ruleTable, ruleQb)) {
       const value = row[storedName];
       if (value !== null && value !== undefined && !answered.includes(value)) {
         answered.push(value);
@@ -798,7 +831,10 @@ export class PropertyIndexRead {
    * The type each property the plan names is registered with for its kind, read in one statement;
    * refused by a typed error for the first one that is not registered, or does not stand.
    */
-  private async registeredTypes(plan: Plan): Promise<{ [property: string]: PropertyIndexType }> {
+  private async registeredTypes(
+    plan: Plan,
+    send: PropertyIndexReadStatements
+  ): Promise<{ [property: string]: PropertyIndexType }> {
     const { shape, kind } = plan;
     const named: string[] = [];
     for (const property of [
@@ -810,7 +846,7 @@ export class PropertyIndexRead {
         named.push(property);
       }
     }
-    const registered: IndexedProperty[] = await this.runtime.systemRows(
+    const registered: IndexedProperty[] = await send.systemRows(
       shape.propertiesTable,
       new QueryBuilder<IndexedProperty>(shape.propertiesTable.name)
         .condition({ field: 'kind', operator: '=', value: kind })

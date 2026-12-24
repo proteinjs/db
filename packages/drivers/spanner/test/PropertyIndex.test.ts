@@ -131,6 +131,13 @@ class PropertyEntryTable extends Table<Entry> {
         if (!runAsSystem && scene.hideNoted) {
           qb.condition({ field: 'note', operator: 'IS NULL' });
         }
+        // The table's rule is asked as a caller's read of its rows is made: in a read by a
+        // property, after the index rows were read and before the rows are.
+        const act = runAsSystem ? undefined : scene.beforeTheRowsAreRead;
+        if (act) {
+          scene.beforeTheRowsAreRead = undefined;
+          await act();
+        }
       },
     }),
     binder: new ReferenceColumn<Binder>('binder', 'db_test_property_binder', false),
@@ -247,6 +254,8 @@ type PropertyIndexScene = {
   refuseIndexRows: boolean;
   /** The entries table's own read rule leaves the rows that carry a note out of a caller's read. */
   hideNoted: boolean;
+  /** Run once, as the entries table's rule is next asked for a caller's read of its rows. */
+  beforeTheRowsAreRead?: () => Promise<void>;
   /** What the watcher on the properties table was told after an update: the row's id and the state written. */
   told: [id: string | undefined, state: string | undefined][];
 };
@@ -357,6 +366,15 @@ const getTable = (tableName: string): Table<any> =>
   [entries, binders, shelves, shelfGrants, genres, books].find((table) => table.name === tableName) ??
   tableByName(tableName);
 const spannerDriver = new SpannerDriver(spannerConfig, getTable);
+/**
+ * The sessions the driver's database has out of its pool, once the event loop has turned: an ended
+ * snapshot gives its session back on the turn after its end, and one that was never ended keeps it.
+ */
+const sessionsBorrowed = async (): Promise<number> => {
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  return (spannerDriver as unknown as { getSpannerDb(): { pool_: { borrowed: number } } }).getSpannerDb().pool_
+    .borrowed;
+};
 
 const shape = new PropertyIndexSchema().shapeOf(entries, 'fields');
 /** The index's two tables, typed loosely: the index rows also hold the kind's own column and the copies. */
@@ -480,6 +498,7 @@ describe('a table whose JSON column declares a property index', () => {
     scene.keepRows = false;
     scene.refuseIndexRows = false;
     scene.hideNoted = false;
+    scene.beforeTheRowsAreRead = undefined;
     scene.told.length = 0;
     actAs(ada);
     await emptied(entryTables);
@@ -844,6 +863,37 @@ describe('a table whose JSON column declares a property index', () => {
       );
 
       expect(pagesOf(rows)).toEqual([4, 1]);
+    });
+
+    test('the statements of one read see the table at one moment: a row deleted after its index rows were read and before the rows are is answered as it stood, and the snapshot is ended with the read, also when the read throws', async () => {
+      await standing(letter, 'pages', 'number');
+      const written: Entry[] = [];
+      for (const pages of [3, 2, 1]) {
+        written.push(await db.insert(entries, { form: letter, fields: { pages } }));
+      }
+      const byPages = () =>
+        letters()
+          .sort([{ field: 'fields', property: 'pages', desc: true }])
+          .paginate({ start: 0, end: 10 });
+      scene.beforeTheRowsAreRead = async () => {
+        await systemDb.delete(entries, { id: written[1].id });
+      };
+
+      expect(pagesOf(await db.query(entries, byPages()))).toEqual([3, 2, 1]);
+      // The row is gone for the read after it.
+      expect(pagesOf(await db.query(entries, byPages()))).toEqual([3, 1]);
+      expect(await sessionsBorrowed()).toBe(0);
+
+      // A read that throws after its snapshot was opened: a property nobody added.
+      await expect(
+        db.query(
+          entries,
+          letters()
+            .sort([{ field: 'fields', property: 'never added' }])
+            .paginate({ start: 0, end: 10 })
+        )
+      ).rejects.toThrow(/is not indexed for the kind/);
+      expect(await sessionsBorrowed()).toBe(0);
     });
 
     /** Seven of Ada's letters, with a number, a text and a time indexed: some hold all three, some one, one none. */

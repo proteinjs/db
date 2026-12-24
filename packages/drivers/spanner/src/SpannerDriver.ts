@@ -1,4 +1,4 @@
-import { Database, Instance, protos, Spanner, SpannerOptions, Transaction } from '@google-cloud/spanner';
+import { Database, Instance, protos, Snapshot, Spanner, SpannerOptions, Transaction } from '@google-cloud/spanner';
 import { SessionPoolOptions } from '@google-cloud/spanner/build/src/session-pool';
 import { DeadlineError } from '@google-cloud/spanner/build/src/transaction-runner';
 import {
@@ -365,19 +365,35 @@ export class SpannerDriver implements DbDriver {
   }
 
   /**
-   * Execute a query.
+   * Execute a query: on `transaction` where one is handed (a read-write transaction, or the
+   * read-only snapshot of {@link runInReadSnapshot}), else as a single-use read of the database.
    */
   async runQuery(
     generateStatement: (config: DbDriverQueryStatementConfig) => Statement,
-    transaction?: Transaction
+    transaction?: Transaction | Snapshot
   ): Promise<any[]> {
     const callSiteStack = this.callSiteStack(this.runQuery);
     return await this.executeQuery(generateStatement, transaction || this.getSpannerDb(), callSiteStack);
   }
 
+  /**
+   * Run `fn` with one read-only snapshot of the database, a strong read at the moment it is taken:
+   * every query `fn` hands it ({@link runQuery}) reads the database as it stood then. The snapshot
+   * is ended, and its session returned to the pool, when `fn` settles, whether it resolved or
+   * threw.
+   */
+  async runInReadSnapshot<T>(fn: (snapshot: Snapshot) => Promise<T>): Promise<T> {
+    const [snapshot] = await this.getSpannerDb().getSnapshot();
+    try {
+      return await fn(snapshot);
+    } finally {
+      snapshot.end();
+    }
+  }
+
   private async executeQuery(
     generateStatement: (config: DbDriverQueryStatementConfig) => Statement,
-    runner: Database | Transaction,
+    runner: Database | Transaction | Snapshot,
     callSiteStack?: string
   ): Promise<any[]> {
     const { sql, namedParams } = generateStatement({
@@ -513,9 +529,9 @@ export class SpannerDriver implements DbDriver {
    * in issue order, each once the one before it has been ANSWERED (see STATEMENT_LANES) — a
    * statement that failed still yields its turn, so a rejected statement never blocks the next
    * (the runner decides what a failure means). A Database handle (a single-use read) has no
-   * sequence and sends at once.
+   * sequence and sends at once, and so does a read-only snapshot, whose reads wait on no lock.
    */
-  private inStatementOrder<T>(runner: Database | Transaction, send: () => Promise<T>): Promise<T> {
+  private inStatementOrder<T>(runner: Database | Transaction | Snapshot, send: () => Promise<T>): Promise<T> {
     if (!(runner instanceof Transaction)) {
       return send();
     }
@@ -564,7 +580,7 @@ export class SpannerDriver implements DbDriver {
     error: unknown,
     durationMs: number,
     callSiteStack: string | undefined,
-    runner: Database | Transaction
+    runner: Database | Transaction | Snapshot
   ): Error {
     const statement = SpannerOperationError.statementShape(sql);
     const failure =
@@ -617,7 +633,7 @@ export class SpannerDriver implements DbDriver {
    * caller-managed handle, a single-use read), is a failure.
    */
   private retriedAbort(
-    runner: Database | Transaction,
+    runner: Database | Transaction | Snapshot,
     error: unknown
   ): { attempt: number; bounded: boolean } | undefined {
     const driven = SpannerDriver.RUNNER_ATTEMPTS.get(runner as Transaction);
@@ -1139,7 +1155,7 @@ export class SpannerDriver implements DbDriver {
    *   but for an unreachable emulator, which the client library's own result stream sends again
    *   by itself, with no wait of its own: emulatorChannelOptions is what spaces those.
    */
-  private queryGaxOptions(runner: Database | Transaction): {
+  private queryGaxOptions(runner: Database | Transaction | Snapshot): {
     timeout: number;
     retryRequestOptions?: { noResponseRetries: number };
   } {

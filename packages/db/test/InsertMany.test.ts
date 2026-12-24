@@ -852,6 +852,30 @@ describe('a read by a property, by what is sent', () => {
     }
   }
 
+  /** A scripted driver that gives a read-only snapshot, and keeps what each read was handed as its transaction. */
+  class SnapshotReads extends ScriptedReads {
+    handed: unknown[] = [];
+    opened = 0;
+    ended = 0;
+
+    async runQuery(
+      generateStatement?: (config: DbDriverQueryStatementConfig) => Statement,
+      transaction?: unknown
+    ): Promise<never[]> {
+      this.handed.push(transaction);
+      return await super.runQuery(generateStatement);
+    }
+
+    async runInReadSnapshot<T>(fn: (snapshot: unknown) => Promise<T>): Promise<T> {
+      this.opened += 1;
+      try {
+        return await fn({ snapshot: this.opened });
+      } finally {
+        this.ended += 1;
+      }
+    }
+  }
+
   const registered = (state: string) => ({
     id: 'property-1',
     kind: 'letter',
@@ -908,7 +932,7 @@ describe('a read by a property, by what is sent', () => {
 
   /** The read's own steps, reached as these suites reach a private member: by a typed cast, never by a public method. */
   type PropertyIndexReadInternals = {
-    askedFirst(plan: unknown, indexQb: QueryBuilder<any>, rule: unknown): Promise<boolean>;
+    askedFirst(plan: unknown, indexQb: QueryBuilder<any>, rule: unknown, send: unknown): Promise<boolean>;
   };
 
   beforeEach(() => {
@@ -1326,4 +1350,40 @@ describe('a read by a property, by what is sent', () => {
       }
     }
   );
+
+  test('the statements of one read ride one read-only snapshot, the system’s among them, and it is ended with the read, also when the read throws; a read that sends nothing opens none; inside a caller’s transaction they ride the transaction and none is opened', async () => {
+    const oneWindow = () => [
+      [registered('standing')],
+      [{ cabinet_id: 'c-1' }],
+      [indexRowOf('row-9', 9)],
+      [{ id: 'row-9', form: 'letter', cabinet: 'c-1' }],
+    ];
+    const fourTables = [FOLDER_PROPERTIES, cabinetReaderTable.name, FOLDER_INDEX, folderTable.name];
+    const driver = new SnapshotReads();
+    driver.answers = oneWindow();
+
+    await asACaller(driver, (db) => db.query(folderTable, foldersByPages(['c-1'])));
+
+    expect(driver.tablesRead()).toEqual(fourTables);
+    expect(driver.handed).toEqual([{ snapshot: 1 }, { snapshot: 1 }, { snapshot: 1 }, { snapshot: 1 }]);
+    expect([driver.opened, driver.ended]).toEqual([1, 1]);
+
+    // The properties table answers nothing: the read throws after its snapshot was opened.
+    const thrown = new SnapshotReads();
+    await expect(asACaller(thrown, (db) => db.query(folderTable, foldersByPages(['c-1'])))).rejects.toBeInstanceOf(
+      PropertyNotIndexedError
+    );
+    expect([thrown.opened, thrown.ended]).toEqual([1, 1]);
+
+    const nothingSent = new SnapshotReads();
+    await asACaller(nothingSent, (db) => db.query(folderTable, foldersByPages([])));
+    expect([nothingSent.opened, nothingSent.read]).toEqual([0, []]);
+
+    const inATransaction = new SnapshotReads();
+    inATransaction.answers = oneWindow();
+    await asACaller(inATransaction, (db) => db.runTransaction(() => db.query(folderTable, foldersByPages(['c-1']))));
+    expect(inATransaction.tablesRead()).toEqual(fourTables);
+    expect(inATransaction.handed).toEqual(fourTables.map(() => ({ id: 'transaction-1' })));
+    expect(inATransaction.opened).toBe(0);
+  });
 });
