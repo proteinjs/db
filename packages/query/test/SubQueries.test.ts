@@ -477,7 +477,7 @@ describe('QueryBuilder - Sub Query Support', () => {
   });
 
   test('A query inside a condition names the index of its own table, as the read that holds it does', () => {
-    // A driver's own words for the index a read names (the Spanner shape).
+    // A stand-in for a driver's own words for the index a read names: a hint written after the table's name.
     const forceIndexExpression = (indexName: string) => `@{FORCE_INDEX=${indexName}}`;
     const engineers = new QueryBuilder<Employee>(tableName)
       .forceIndex('Employee_by_department')

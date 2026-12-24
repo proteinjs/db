@@ -1,4 +1,5 @@
 import { isInstanceOf } from '@proteinjs/util';
+import { StatementUtil } from '@proteinjs/db-query';
 import { Column, Table, getColumnPropertyName, getTables } from '../Table';
 import { Record, isRecordColumn, withRecordColumns } from '../Record';
 import {
@@ -57,6 +58,14 @@ export type PropertyIndexShape = {
   propertiesTable: Table<IndexedProperty>;
   /** The declaring table's column that says a row's kind, by its property name; absent when it names none. */
   kind?: string;
+  /**
+   * The name of the declaring table's own index of the kind alone (or of the kind and then the
+   * row's id), where it declares one: that index holds one kind's rows in the order of their id,
+   * so a walk of a kind's rows by id (a fill's, a removal's) names it. Absent where the
+   * declaration names no kind, and where every index led by the kind holds another column next:
+   * a walk through such an index would be sorted from every row of the kind, so it names none.
+   */
+  kindIndex?: string;
   /**
    * The columns of the table's kind (`PropertyIndexDeclaration.columns`) an index row copies from
    * its row: the index table's property, and the declaring table's property of the same stored name.
@@ -378,11 +387,29 @@ export class PropertyIndexSchema {
         [{ columns: ['kind', 'property'], name: `${propertiesTableName}_unique`, unique: true }]
       ),
       kind: declaration.kind,
+      kindIndex: declaration.kind === undefined ? undefined : this.indexOfTheKindAlone(table, declaration.kind),
       scoping,
       included: copies.map(({ base, copy, desc }) => ({ base, copy, desc })),
       readIndexes,
       rowIndex,
     };
+  }
+
+  /**
+   * The name, as the drivers spell it, of the table's declared index of `kind` alone, or of `kind`
+   * and then the row's id; undefined where it declares none (`PropertyIndexShape.kindIndex`).
+   */
+  private indexOfTheKindAlone(table: Table<any>, kind: string): string | undefined {
+    const index = table.indexes.find(({ columns }) => {
+      const key = columns as string[];
+      return key[0] === kind && (key.length === 1 || (key.length === 2 && key[1] === 'id'));
+    });
+    if (!index) {
+      return undefined;
+    }
+
+    const stored = (index.columns as string[]).map((prop) => ((table.columns as any)[prop] as Column<any, any>).name);
+    return StatementUtil.getIndexName(table.name, { name: index.name, columns: stored, unique: index.unique });
   }
 
   /** The index table's own columns: what the library gives it, before the kind's columns and the record's. */

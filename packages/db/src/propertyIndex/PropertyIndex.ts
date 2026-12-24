@@ -237,6 +237,10 @@ export class PropertyIndex {
    * One window of a walk of the property's kind: the ids of the next rows of that kind after
    * `after`, by id, whoever they belong to; undefined when the property no longer says `state`
    * (the work that walks was overtaken, or the property is gone).
+   *
+   * It names the table's own index of the kind alone where the table declares one
+   * (`PropertyIndexShape.kindIndex`): that index holds a kind's rows in the order of their id, so
+   * a window is read in order from its place whatever the database guesses of the table.
    */
   private async window(
     propertyId: string,
@@ -254,6 +258,9 @@ export class PropertyIndex {
     }
     if (after !== undefined) {
       qb.condition({ field: 'id', operator: '>', value: after });
+    }
+    if (this.shape.kindIndex !== undefined) {
+      qb.forceIndex(this.shape.kindIndex);
     }
     qb.select({ fields: ['id'] })
       .sort([{ field: 'id' }])
