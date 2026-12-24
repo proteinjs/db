@@ -9,7 +9,7 @@ import { DateColumn, DateTimeColumn, DynamicReferenceColumn, DynamicReferenceTab
 import { StatementConfigFactory } from '../StatementConfigFactory';
 import { EncryptedColumns } from '../encryption/EncryptedColumns';
 import { findDbEncryptionConfig } from '../encryption/DbEncryptionConfig';
-import { PropertyIndexSchema } from '../propertyIndex/PropertyIndexSchema';
+import { PropertyIndexDeclarationError, PropertyIndexSchema } from '../propertyIndex/PropertyIndexSchema';
 
 /**
  * Thrown by the pre-sync duplicate check when a unique index is about to be added to an existing
@@ -54,6 +54,8 @@ export class TableManager {
   public columnTypeFactory: ColumnTypeFactory;
   public schemaOperations: SchemaOperations;
   public schemaMetadata: SchemaMetadata;
+  /** Whether the driver's package said what a property index rests on ({@link keepingPropertyIndexes}). */
+  private keepsPropertyIndexes = false;
 
   constructor(
     dbDriver: DbDriver,
@@ -65,6 +67,21 @@ export class TableManager {
     this.columnTypeFactory = columnTypeFactory;
     this.schemaOperations = schemaOperations;
     this.schemaMetadata = schemaMetadata ? schemaMetadata : new SchemaMetadata(dbDriver);
+  }
+
+  /**
+   * Said by a driver's own package, where it builds its table manager: the transactions this
+   * driver runs are serializable, and one the database aborts is run again from the start of its
+   * body. A property index (`ColumnOptions.propertyIndex`) rests on both: a row and its index rows
+   * are written in one transaction, and they keep one order only then. Where it was never said, a
+   * table that declares a property index is refused at load ({@link validatePropertyIndex}).
+   *
+   * It says something of the driver's transactions and nothing else: no driver is asked which it
+   * is, and a driver whose package cannot say it loads every table that declares none.
+   */
+  keepingPropertyIndexes(): this {
+    this.keepsPropertyIndexes = true;
+    return this;
   }
 
   async tableExists(table: Table<any>) {
@@ -88,6 +105,7 @@ export class TableManager {
       this.validateRetiredIndexes(table);
       this.validateIndexOrders(table);
       this.validateDeleteRowsOlderThan(table);
+      this.validatePropertyIndex(table);
       if (await this.tableExists(table)) {
         existingTables.push(table);
       } else {
@@ -122,6 +140,7 @@ export class TableManager {
     this.validateRetiredIndexes(table);
     this.validateIndexOrders(table);
     this.validateDeleteRowsOlderThan(table);
+    this.validatePropertyIndex(table);
 
     if (await this.tableExists(table)) {
       await this.alterTableIfChanged(table);
@@ -505,6 +524,27 @@ export class TableManager {
 
     if (!this.schemaMetadata.getDeleteRowsOlderThan) {
       return refuse(`this driver's database has no age-out of its own, so the rows would never leave`);
+    }
+  }
+
+  /**
+   * A declared property index (`ColumnOptions.propertyIndex`) is refused by name before any schema
+   * is read where the driver's package never said that its transactions keep a row and its index
+   * rows in order ({@link keepingPropertyIndexes}). A table that declares none asks nothing more
+   * of any driver.
+   */
+  private validatePropertyIndex(table: Table<any>): void {
+    if (this.keepsPropertyIndexes) {
+      return;
+    }
+
+    const [column] = new PropertyIndexSchema().declaringColumns(table);
+    if (column !== undefined) {
+      throw new PropertyIndexDeclarationError(
+        table.name,
+        column,
+        `this driver does not support a property index, which needs transactions that are serializable and are run again when the database aborts them; remove propertyIndex from '${column}' or use a driver that supports it`
+      );
     }
   }
 
