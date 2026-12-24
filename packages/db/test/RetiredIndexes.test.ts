@@ -88,12 +88,12 @@ describe('retired indexes at the reconcile', () => {
         getIndexes: async () => live,
         ...(largestFirst
           ? {
-              getLiveIndexes: async () => {
-                const liveIndexes: { [indexName: string]: { columns: string[]; desc: string[] } } = {};
+              getExistingIndexes: async () => {
+                const existingIndexes: { [indexName: string]: { columns: string[]; desc: string[] } } = {};
                 for (const indexName of Object.keys(live)) {
-                  liveIndexes[indexName] = { columns: live[indexName], desc: largestFirst[indexName] ?? [] };
+                  existingIndexes[indexName] = { columns: live[indexName], desc: largestFirst[indexName] ?? [] };
                 }
-                return liveIndexes;
+                return existingIndexes;
               },
             }
           : {}),

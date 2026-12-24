@@ -1,7 +1,7 @@
 import { ParameterizationConfig, QueryBuilder } from '@proteinjs/db-query';
 import { Table } from '../Table';
 import { DbDriver } from '../Db';
-import { LiveDeleteRowsOlderThan, LiveIndex } from './SchemaOperations';
+import { LiveDeleteRowsOlderThan, ExistingIndex } from './SchemaOperations';
 
 export class SchemaMetadata {
   constructor(
@@ -155,5 +155,5 @@ export class SchemaMetadata {
    * `desc` at table load where the driver's reader has no such method: a direction it could not
    * read back would look like a changed index at every start.
    */
-  getLiveIndexes?(table: Table<any>): Promise<{ [keyName: string]: LiveIndex }>;
+  getExistingIndexes?(table: Table<any>): Promise<{ [keyName: string]: ExistingIndex }>;
 }

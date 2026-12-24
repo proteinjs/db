@@ -2,7 +2,7 @@ import { Logger } from '@proteinjs/logger';
 import { isInstanceOf } from '@proteinjs/util';
 import { QueryBuilder, StatementUtil } from '@proteinjs/db-query';
 import { Column, Table, getColumnPropertyName, getTables } from '../Table';
-import { LiveDeleteRowsOlderThan, LiveIndex, SchemaOperations, TableChanges } from './SchemaOperations';
+import { LiveDeleteRowsOlderThan, ExistingIndex, SchemaOperations, TableChanges } from './SchemaOperations';
 import { SchemaMetadata } from './SchemaMetadata';
 import { DbDriver } from '../Db';
 import { DateColumn, DateTimeColumn, DynamicReferenceColumn, DynamicReferenceTableNameColumn } from '../Columns';
@@ -412,7 +412,7 @@ export class TableManager {
    * An index that says which of its columns it stores largest first (`Table.indexes`, `desc`) is
    * refused by name before any schema is read where the sync could not keep it true: a column
    * named that is none of the index's own, and a driver whose metadata reader does not read the
-   * order a standing index stores its columns in (it has no {@link SchemaMetadata.getLiveIndexes}),
+   * order a standing index stores its columns in (it has no {@link SchemaMetadata.getExistingIndexes}),
    * where the declared index would look changed, and be made again, at every start. An index
    * that names none asks nothing more of any driver.
    */
@@ -433,7 +433,7 @@ export class TableManager {
         return refuse(`${notItsOwn.join(', ')} is no column of the index`);
       }
 
-      if (!this.schemaMetadata.getLiveIndexes) {
+      if (!this.schemaMetadata.getExistingIndexes) {
         return refuse(
           `this driver does not read the order a standing index stores its columns in, so the index would be made again at every start`
         );
@@ -768,7 +768,7 @@ export class TableManager {
   }
 
   private async getIndexOperations(table: Table<any>) {
-    const liveIndexes = await this.liveIndexes(table);
+    const existingIndexes = await this.existingIndexes(table);
     const indexesToDrop: {
       name?: string;
       columns: string | string[];
@@ -786,8 +786,8 @@ export class TableManager {
       JSON.stringify(columns.map((column) => (largestFirst.includes(column) ? `${column} DESC` : column)));
     const currentIndexMap: { [serializedColumns: string]: boolean } = {};
     const existingIndexMap: { [serializedColumns: string]: boolean } = {};
-    for (const keyName in liveIndexes) {
-      existingIndexMap[serialized(liveIndexes[keyName].columns, liveIndexes[keyName].desc)] = true;
+    for (const keyName in existingIndexes) {
+      existingIndexMap[serialized(existingIndexes[keyName].columns, existingIndexes[keyName].desc)] = true;
     }
 
     if (table.indexes) {
@@ -810,14 +810,14 @@ export class TableManager {
     // An index the table declares RETIRED is dropped by its name wherever it stands — unique or
     // not, whatever its suffix; the suffix rules below keep only what the table never claimed.
     const retiredIndexNames = new Set(table.retiredIndexes);
-    for (const keyName in liveIndexes) {
-      const existingIndex = liveIndexes[keyName].columns;
+    for (const keyName in existingIndexes) {
+      const existingIndex = existingIndexes[keyName].columns;
       if (retiredIndexNames.has(keyName)) {
         indexesToDrop.push({ name: keyName, columns: existingIndex });
         continue;
       }
 
-      const serializedColumns = serialized(existingIndex, liveIndexes[keyName].desc);
+      const serializedColumns = serialized(existingIndex, existingIndexes[keyName].desc);
       if (
         !currentIndexMap[serializedColumns] &&
         keyName != 'PRIMARY' &&
@@ -835,17 +835,17 @@ export class TableManager {
 
   /**
    * The table's standing indexes: through the reader that also reads the order each stores its
-   * columns in, where the driver's metadata has one ({@link SchemaMetadata.getLiveIndexes}), else
+   * columns in, where the driver's metadata has one ({@link SchemaMetadata.getExistingIndexes}), else
    * through {@link SchemaMetadata.getIndexes}, every column then read as stored smallest first.
    * One read of the schema either way.
    */
-  private async liveIndexes(table: Table<any>): Promise<{ [keyName: string]: LiveIndex }> {
-    if (this.schemaMetadata.getLiveIndexes) {
-      return await this.schemaMetadata.getLiveIndexes(table);
+  private async existingIndexes(table: Table<any>): Promise<{ [keyName: string]: ExistingIndex }> {
+    if (this.schemaMetadata.getExistingIndexes) {
+      return await this.schemaMetadata.getExistingIndexes(table);
     }
 
     const columnsByName = await this.schemaMetadata.getIndexes(table);
-    const live: { [keyName: string]: LiveIndex } = {};
+    const live: { [keyName: string]: ExistingIndex } = {};
     for (const keyName in columnsByName) {
       live[keyName] = { columns: columnsByName[keyName], desc: [] };
     }

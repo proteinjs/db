@@ -83,24 +83,24 @@ describe('QueryBuilder - Select tests', () => {
   });
 
   // A driver's own words for the index a read names (the Spanner shape).
-  const throughIndexExpression = (indexName: string) => `@{FORCE_INDEX=${indexName}}`;
+  const forceIndexExpression = (indexName: string) => `@{FORCE_INDEX=${indexName}}`;
 
   test('Select through a named index: the name follows the table in the driver’s own words, and a read that names none is written as it always was', () => {
     const olderFirst = () =>
       new QueryBuilder<Employee>(tableName)
-        .throughIndex('Employee_by_country')
+        .forceIndex('Employee_by_country')
         .condition({ field: 'country', operator: '=', value: 'USA' })
         .sort([{ field: 'age', desc: true }])
         .paginate({ start: 0, end: 10 });
 
-    expect(olderFirst().toSql({ throughIndexExpression }).sql).toBe(
+    expect(olderFirst().toSql({ forceIndexExpression }).sql).toBe(
       "SELECT * FROM `Employee`@{FORCE_INDEX=Employee_by_country} WHERE `country` = 'USA' ORDER BY `age` DESC LIMIT 10 OFFSET 0;"
     );
     // Named again, the later name stands.
     expect(
       olderFirst()
-        .throughIndex('Employee_by_age')
-        .toSql({ dbName, throughIndexExpression, useParams: true, useNamedParams: true }).sql
+        .forceIndex('Employee_by_age')
+        .toSql({ dbName, forceIndexExpression, useParams: true, useNamedParams: true }).sql
     ).toBe(
       'SELECT * FROM `test`.`Employee`@{FORCE_INDEX=Employee_by_age} WHERE `country` = @param0 ORDER BY `age` DESC LIMIT 10 OFFSET 0;'
     );
@@ -108,18 +108,18 @@ describe('QueryBuilder - Select tests', () => {
     expect(
       new QueryBuilder<Employee>(tableName)
         .condition({ field: 'country', operator: '=', value: 'USA' })
-        .toSql({ dbName, throughIndexExpression }).sql
+        .toSql({ dbName, forceIndexExpression }).sql
     ).toBe("SELECT * FROM `test`.`Employee` WHERE `country` = 'USA';");
   });
 
   test('a read that names its index is refused, and no statement is written, where the driver gives no words for it or the name is not a plain name', () => {
-    expect(() => new QueryBuilder<Employee>(tableName).throughIndex('Employee_by_country').toSql({ dbName })).toThrow(
-      "Query on Employee names the index it reads through ('Employee_by_country'), but the driver's statement config provides no throughIndexExpression"
+    expect(() => new QueryBuilder<Employee>(tableName).forceIndex('Employee_by_country').toSql({ dbName })).toThrow(
+      "Query on Employee names the index it reads through ('Employee_by_country'), but the driver's statement config provides no forceIndexExpression"
     );
     expect(() =>
       new QueryBuilder<Employee>(tableName)
-        .throughIndex('Employee_by_country} @{JOIN_METHOD=HASH_JOIN')
-        .toSql({ dbName, throughIndexExpression })
+        .forceIndex('Employee_by_country} @{JOIN_METHOD=HASH_JOIN')
+        .toSql({ dbName, forceIndexExpression })
     ).toThrow('the name of the index a read reads through is not a plain name');
   });
 

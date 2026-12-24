@@ -3,7 +3,7 @@ import { Database } from '@google-cloud/spanner';
 import {
   DateTimeColumn,
   Db,
-  LiveIndex,
+  ExistingIndex,
   QueryBuilder,
   Record,
   StringColumn,
@@ -59,7 +59,7 @@ const memberTable = (): Table<Member> =>
 type SpannerTableManager = ReturnType<SpannerDriver['getTableManager']>;
 
 /** This driver's reader of a table's standing indexes with the order each stores its columns in. */
-type LiveIndexesReader = { getLiveIndexes(table: Table<any>): Promise<{ [indexName: string]: LiveIndex }> };
+type ExistingIndexesReader = { getExistingIndexes(table: Table<any>): Promise<{ [indexName: string]: ExistingIndex }> };
 
 /** House-style access to the driver-specific classifiers. */
 const classifier = (tableManager: SpannerTableManager) =>
@@ -117,10 +117,10 @@ describe('a retired index dropped under contention', () => {
     // re-read sees the true (post-winner) schema.
     const loserTm = spannerDriver.getTableManager();
     // The planning read is the reader of the standing indexes with their order: the one the sync reads through.
-    const loserMetadata = loserTm.schemaMetadata as unknown as LiveIndexesReader;
-    const realGetLiveIndexes = loserMetadata.getLiveIndexes.bind(loserMetadata);
-    jest.spyOn(loserMetadata, 'getLiveIndexes').mockImplementationOnce(async (table) => ({
-      ...(await realGetLiveIndexes(table)),
+    const loserMetadata = loserTm.schemaMetadata as unknown as ExistingIndexesReader;
+    const realGetExistingIndexes = loserMetadata.getExistingIndexes.bind(loserMetadata);
+    jest.spyOn(loserMetadata, 'getExistingIndexes').mockImplementationOnce(async (table) => ({
+      ...(await realGetExistingIndexes(table)),
       [RETIRED]: { columns: ['email'], desc: [] },
     }));
     const loserWarnSpy = spyOnReconcileWarn(loserTm);
@@ -203,8 +203,8 @@ describe('an index declared with a column stored newest first', () => {
 
   const dropTable = getDropTestTable(spannerDriver);
   const tableManager = spannerDriver.getTableManager();
-  const liveIndexes = async () =>
-    await (tableManager.schemaMetadata as unknown as LiveIndexesReader).getLiveIndexes(visitTable());
+  const existingIndexes = async () =>
+    await (tableManager.schemaMetadata as unknown as ExistingIndexesReader).getExistingIndexes(visitTable());
 
   beforeAll(async () => {
     await SpannerEmulatorProvisioner.ensureProvisioned(spannerConfig);
@@ -222,13 +222,13 @@ describe('an index declared with a column stored newest first', () => {
 
   test('the schema sync makes it so, and a second sync asks the database for nothing', async () => {
     await tableManager.loadTable(visitTable());
-    expect((await liveIndexes())[NEWEST]).toEqual({ columns: ['team', 'seen_at'], desc: ['seen_at'] });
+    expect((await existingIndexes())[NEWEST]).toEqual({ columns: ['team', 'seen_at'], desc: ['seen_at'] });
 
     const schemaUpdates = jest.spyOn(spannerDriver, 'runUpdateSchema');
     await tableManager.loadTable(visitTable());
 
     expect(schemaUpdates).not.toHaveBeenCalled();
-    expect((await liveIndexes())[NEWEST]).toEqual({ columns: ['team', 'seen_at'], desc: ['seen_at'] });
+    expect((await existingIndexes())[NEWEST]).toEqual({ columns: ['team', 'seen_at'], desc: ['seen_at'] });
   }, 60000);
 
   test('a read that names the index is sent with the name in Spanner’s own words, and the database answers it', async () => {
@@ -239,7 +239,7 @@ describe('an index declared with a column stored newest first', () => {
 
     const rows = await db.query(
       visitTable(),
-      new QueryBuilder<Visit>(VISITS).throughIndex(NEWEST).sort([{ field: 'seenAt', desc: true }])
+      new QueryBuilder<Visit>(VISITS).forceIndex(NEWEST).sort([{ field: 'seenAt', desc: true }])
     );
 
     expect(rows).toEqual([]);

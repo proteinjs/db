@@ -1,6 +1,6 @@
 import {
   LiveDeleteRowsOlderThan,
-  LiveIndex,
+  ExistingIndex,
   ParameterizationConfig,
   QueryBuilder,
   SchemaMetadata,
@@ -134,10 +134,10 @@ export class SpannerSchemaMetadata extends SchemaMetadata {
   }
 
   async getIndexes(table: Table<any>): Promise<{ [keyName: string]: string[] }> {
-    const liveIndexes = await this.getLiveIndexes(table);
+    const existingIndexes = await this.getExistingIndexes(table);
     const indexes: { [keyName: string]: string[] } = {};
-    for (const indexName in liveIndexes) {
-      indexes[indexName] = liveIndexes[indexName].columns;
+    for (const indexName in existingIndexes) {
+      indexes[indexName] = existingIndexes[indexName].columns;
     }
 
     return indexes;
@@ -149,13 +149,13 @@ export class SpannerSchemaMetadata extends SchemaMetadata {
    * largest first (`COLUMN_ORDERING` reads `DESC`), which is what a declared `desc` of
    * `Table.indexes` is compared with at the schema sync.
    */
-  async getLiveIndexes(table: Table<any>): Promise<{ [keyName: string]: LiveIndex }> {
+  async getExistingIndexes(table: Table<any>): Promise<{ [keyName: string]: ExistingIndex }> {
     const qb = new QueryBuilder('INDEX_COLUMNS')
       .condition({ field: 'TABLE_NAME', operator: '=', value: table.name })
       .sort([{ field: 'ORDINAL_POSITION', desc: false }]);
     const generateStatement = (config: ParameterizationConfig) => qb.toSql({ dbName: 'INFORMATION_SCHEMA', ...config });
     const results: any[] = await this.dbDriver.runQuery(generateStatement);
-    const indexes: { [keyName: string]: LiveIndex } = {};
+    const indexes: { [keyName: string]: ExistingIndex } = {};
     for (const row of results) {
       if (!row['INDEX_NAME']) {
         continue;
