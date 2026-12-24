@@ -122,4 +122,34 @@ describe('QueryBuilder - Select tests', () => {
         .toSql({ dbName, throughIndexExpression })
     ).toThrow('the name of the index a read reads through is not a plain name');
   });
+
+  test('a part that names a property of a column is never written into a statement: refused by name in a condition, in a group, in a sort and in a query inside a condition', () => {
+    const employees = () => new QueryBuilder<Employee>(tableName);
+    const byNickname = () =>
+      employees().condition({ field: 'name', property: 'nickname', operator: '=', value: 'vee' });
+
+    expect(() => byNickname().toSql({ dbName })).toThrow("names the property 'nickname' of 'name' in a condition");
+    expect(() =>
+      employees()
+        .or([
+          { field: 'name', property: 'nickname', operator: '=', value: 'vee' },
+          { field: 'age', operator: '>', value: 30 },
+        ])
+        .toWhereClause({ dbName })
+    ).toThrow("names the property 'nickname' of 'name' in a condition");
+    expect(() =>
+      employees()
+        .sort([{ field: 'name', property: 'nickname', desc: true }])
+        .toSql({ dbName })
+    ).toThrow("names the property 'nickname' of 'name' in a sort");
+    expect(() =>
+      employees()
+        .condition({ field: 'id', operator: 'IN', value: byNickname().select({ fields: ['id'] }) })
+        .toSql({ dbName })
+    ).toThrow("names the property 'nickname' of 'name' in a condition");
+    // The same read with the property's own column in its place is written.
+    expect(employees().condition({ field: 'name', operator: '=', value: 'vee' }).toSql({ dbName }).sql).toBe(
+      "SELECT * FROM `test`.`Employee` WHERE `name` = 'vee';"
+    );
+  });
 });

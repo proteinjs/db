@@ -511,4 +511,13 @@ describe('the rebuild of a builder read from a text', () => {
       'SELECT * FROM `test`.`Employee`@{FORCE_INDEX=Employee_by_department};'
     );
   });
+
+  it('a description that names a property of a column, in a condition or in a sort, is not rebuilt: it would be read as a part of the column itself', () => {
+    const byAProperty = () =>
+      employees().condition({ field: 'name', property: 'nickname', operator: '=', value: 'vee' });
+    const sortedByAProperty = () => employees().sort([{ field: 'name', property: 'nickname' }]);
+
+    expect(() => QueryBuilder.rebuiltFrom(read(byAProperty()), none)).toThrow(/names a property of a column/);
+    expect(() => QueryBuilder.rebuiltFrom(read(sortedByAProperty()), none)).toThrow(/names a property of a column/);
+  });
 });
