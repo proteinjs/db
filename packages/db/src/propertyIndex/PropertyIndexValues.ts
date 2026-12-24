@@ -62,8 +62,16 @@ export class PropertyIndexValues {
    * code units could split a pair.
    */
   fold(text: string): string {
-    const folded = text.toLowerCase().replace(PropertyIndexValues.FINAL_SIGMA, PropertyIndexValues.SIGMA);
-    return Array.from(folded).slice(0, PropertyIndexSchema.TEXT_WIDTH).join('');
+    return Array.from(this.foldWhole(text)).slice(0, PropertyIndexSchema.TEXT_WIDTH).join('');
+  }
+
+  /**
+   * A text folded and not yet cut. A read counts its code points: a text that a caller compares a
+   * property with and that folds to the column's width or more is one the column holds cut, so
+   * the read refuses it.
+   */
+  foldWhole(text: string): string {
+    return text.toLowerCase().replace(PropertyIndexValues.FINAL_SIGMA, PropertyIndexValues.SIGMA);
   }
 
   /** Whether two values are the same value: what the keeper asks before it writes an index row again. */

@@ -1,6 +1,7 @@
 import { SourceRepository } from '@proteinjs/reflection';
 import { Condition, QueryBuilder, Statement } from '@proteinjs/db-query';
-import { Db, DbDriver, DbDriverDmlStatementConfig } from '../src/Db';
+import { Db, DbDriver, DbDriverDmlStatementConfig, DbDriverQueryStatementConfig } from '../src/Db';
+import { PropertyIndexNotStandingError, PropertyNotIndexedError } from '../src/propertyIndex/PropertyIndexRead';
 import { Table, tableByName } from '../src/Table';
 import { Record, RecordSerializer, withRecordColumns } from '../src/Record';
 import { BooleanColumn, ObjectColumn, ReferenceArrayColumn, StringColumn } from '../src/Columns';
@@ -692,5 +693,254 @@ describe('an update of a table that declares a property index', () => {
     } finally {
       objects.mockRestore();
     }
+  });
+});
+
+/**
+ * What a read by a property sends (`PropertyIndexRead`), by statements and in their order, and what
+ * it refuses before it sends any. The rows a reader then gets are the first driver's emulator
+ * suite's; these facts read none.
+ */
+describe('a read by a property, by what is sent', () => {
+  interface Ledger extends Record {
+    keeper?: string;
+    form?: string | null;
+    title?: string | null;
+    facts?: { [property: string]: unknown } | null;
+  }
+
+  /** Whose rows the stand-in kind's rule lets a caller read: one keeper, as a scoped kind's rule does, unless a case says more. */
+  let readable: string[] = ['ada'];
+
+  /** A stand-in for a kind's function: one column that says whose a row is, with a rule that adds its values to a caller's read. */
+  const withKeeperColumns = (columns: any): any =>
+    Object.assign(
+      {
+        keeper: new StringColumn(
+          'keeper',
+          {
+            addToQuery: async (qb: QueryBuilder, runAsSystem: boolean) => {
+              if (!runAsSystem) {
+                qb.condition({ field: 'keeper', operator: 'IN', value: readable });
+              }
+            },
+          },
+          36
+        ),
+      },
+      withRecordColumns<any>(columns)
+    );
+
+  const ledgerTable = new (class extends Table<Ledger> {
+    public name = 'read_indexed_ledger';
+    public auth: Table<Ledger>['auth'] = { db: { all: 'public' } };
+    public columns: Table<Ledger>['columns'] = withKeeperColumns({
+      form: new StringColumn('form'),
+      title: new StringColumn('title'),
+      facts: new ObjectColumn<Ledger['facts']>('facts', {
+        propertyIndex: { kind: 'form', columns: withKeeperColumns },
+      }),
+    });
+    public indexes: Table<Ledger>['indexes'] = [{ columns: ['form'] }];
+  })() as Table<Ledger>;
+
+  /** Keeps the text of every read it is handed, as the first driver would write it, and answers each from a script, in order. */
+  class ScriptedReads extends RecordingDriver {
+    read: string[] = [];
+    answers: { [storedName: string]: unknown }[][] = [];
+
+    async runQuery(generateStatement?: (config: DbDriverQueryStatementConfig) => Statement): Promise<never[]> {
+      if (!generateStatement) {
+        return [];
+      }
+
+      const { sql } = generateStatement({
+        useParams: true,
+        useNamedParams: true,
+        prefixTablesWithDb: false,
+        getDriverColumnType: () => 'STRING(MAX)',
+        handleCaseSensitivity: (_tableName, columnName) => columnName,
+        throughIndexExpression: (indexName) => `@{FORCE_INDEX=${indexName}}`,
+      });
+      this.read.push(sql);
+      return (this.answers.shift() ?? []) as never[];
+    }
+  }
+
+  const registered = (state: string) => ({
+    id: 'property-1',
+    kind: 'letter',
+    property: 'pages',
+    property_type: 'number',
+    state,
+  });
+  const lettersByPages = () =>
+    new QueryBuilder<Ledger>(ledgerTable.name)
+      .condition({ field: 'form', operator: '=', value: 'letter' })
+      .sort([{ field: 'facts', property: 'pages', desc: true }]);
+
+  /** A caller's Db over a scripted driver, with the ledger table as the one table this start declares in source. */
+  const asACaller = async <V>(driver: DbDriver, act: (db: Db<Ledger>) => Promise<V>): Promise<V> => {
+    const objects = jest
+      .spyOn(SourceRepository.get(), 'objects')
+      .mockImplementation(((type: string) => (type === '@proteinjs/db/Table' ? [ledgerTable] : [])) as any);
+    try {
+      return await act(
+        new Db<Ledger>(
+          driver,
+          (tableName) => (tableName === ledgerTable.name ? ledgerTable : tableByName(tableName)),
+          new TestTransactionContextFactory()
+        )
+      );
+    } finally {
+      objects.mockRestore();
+    }
+  };
+
+  beforeEach(() => {
+    readable = ['ada'];
+  });
+
+  test('a window of a table whose kind’s rule adds a value: the properties named, then the index table’s rows through the read index it names with the rule’s value as an equals, then the rows by their ids as the caller', async () => {
+    const driver = new ScriptedReads();
+    driver.answers = [
+      [registered('standing')],
+      [
+        { row_id: 'row-2', empty: false, number_value: 9 },
+        { row_id: 'row-1', empty: false, number_value: 3 },
+      ],
+      [
+        { id: 'row-1', form: 'letter', keeper: 'ada' },
+        { id: 'row-2', form: 'letter', keeper: 'ada' },
+      ],
+    ];
+
+    const rows = await asACaller(driver, (db) =>
+      db.query(ledgerTable, lettersByPages().paginate({ start: 0, end: 2 }))
+    );
+
+    // the rows, in the order the index table answered them
+    expect(rows.map((row) => row.id)).toEqual(['row-2', 'row-1']);
+    expect(driver.read).toHaveLength(3);
+    const [properties, indexRows, rowsById] = driver.read;
+    expect(properties).toContain('FROM `read_indexed_ledger_facts_properties`');
+    expect(indexRows).toContain(
+      'FROM `read_indexed_ledger_facts_index`@{FORCE_INDEX=read_indexed_ledger_facts_index_down}'
+    );
+    // the rule's one value leads as an equals, and no query stands inside the statement
+    expect(indexRows).toMatch(/`keeper` = @/);
+    expect(indexRows).not.toMatch(/`keeper` IN|\(SELECT/);
+    expect(indexRows).toMatch(/LIMIT 2 OFFSET 0;$/);
+    // the rows are read by their ids under the table's own rule, as any read of the table is
+    expect(rowsById).toMatch(/FROM `read_indexed_ledger` WHERE `id` IN UNNEST\(@\w+\) AND `keeper` IN UNNEST/);
+  });
+
+  test.each<[string, () => QueryBuilder<Ledger>, { [storedName: string]: unknown }[][], RegExp, number]>([
+    [
+      'a property nobody added',
+      () => lettersByPages().paginate({ start: 0, end: 2 }),
+      [[]],
+      /the property 'pages' is not indexed for the kind 'letter'/,
+      1,
+    ],
+    [
+      'a property whose index rows do not stand yet',
+      () => lettersByPages().paginate({ start: 0, end: 2 }),
+      [[registered('building')]],
+      /the index rows of the property 'pages' of the kind 'letter' are still being written/,
+      1,
+    ],
+    [
+      'no kind at its root',
+      () =>
+        new QueryBuilder<Ledger>(ledgerTable.name)
+          .sort([{ field: 'facts', property: 'pages' }])
+          .paginate({ start: 0, end: 2 }),
+      [],
+      /it gives no kind/,
+      0,
+    ],
+    ['no window', () => lettersByPages(), [], /it gives no window/, 0],
+    [
+      'a window that does not start at its first row',
+      () => lettersByPages().paginate({ start: 2, end: 4 }),
+      [],
+      /its window does not start at its first row/,
+      0,
+    ],
+    [
+      'a condition on a column its index rows do not hold',
+      () =>
+        lettersByPages().condition({ field: 'title', operator: '=', value: 'a title' }).paginate({ start: 0, end: 2 }),
+      [],
+      /a condition on 'title', a column its index rows do not hold/,
+      0,
+    ],
+    [
+      'exact case asked of a text property',
+      () =>
+        new QueryBuilder<Ledger>(ledgerTable.name)
+          .condition({ field: 'form', operator: '=', value: 'letter' })
+          .condition({ field: 'facts', property: 'pages', operator: '=', value: 'Three' }, undefined, true)
+          .paginate({ start: 0, end: 2 }),
+      [[{ ...registered('standing'), property_type: 'text' }]],
+      /exact case is asked of the property 'pages'/,
+      1,
+    ],
+    [
+      'a compared text that folds to the width of the column or more',
+      () =>
+        new QueryBuilder<Ledger>(ledgerTable.name)
+          .condition({ field: 'form', operator: '=', value: 'letter' })
+          .condition({ field: 'facts', property: 'pages', operator: '=', value: 'A'.repeat(255) })
+          .paginate({ start: 0, end: 2 }),
+      [[{ ...registered('standing'), property_type: 'text' }]],
+      /folds to 255 characters or more/,
+      1,
+    ],
+    [
+      'a text that contains',
+      () =>
+        new QueryBuilder<Ledger>(ledgerTable.name)
+          .condition({ field: 'form', operator: '=', value: 'letter' })
+          .condition({ field: 'facts', property: 'pages', operator: 'LIKE', value: '%three%' })
+          .paginate({ start: 0, end: 2 }),
+      [[{ ...registered('standing'), property_type: 'text' }]],
+      /a text that contains is not/,
+      1,
+    ],
+  ])(
+    'refused by name before any statement of the index table: %s',
+    async (_name, builder, answers, reason, statementsSent) => {
+      const driver = new ScriptedReads();
+      driver.answers = answers;
+
+      await expect(asACaller(driver, (db) => db.query(ledgerTable, builder()))).rejects.toThrow(reason);
+
+      expect(driver.read).toHaveLength(statementsSent);
+      expect(driver.read.filter((sql) => sql.indexOf('read_indexed_ledger_facts_index') !== -1)).toEqual([]);
+    }
+  );
+
+  test('the two refusals a caller takes by type, and several values that the rule adds at once, which is refused by name', async () => {
+    const notAdded = new ScriptedReads();
+    notAdded.answers = [[]];
+    await expect(
+      asACaller(notAdded, (db) => db.query(ledgerTable, lettersByPages().paginate({ start: 0, end: 2 })))
+    ).rejects.toBeInstanceOf(PropertyNotIndexedError);
+
+    const building = new ScriptedReads();
+    building.answers = [[registered('building')]];
+    await expect(
+      asACaller(building, (db) => db.query(ledgerTable, lettersByPages().paginate({ start: 0, end: 2 })))
+    ).rejects.toBeInstanceOf(PropertyIndexNotStandingError);
+
+    readable = ['ada', 'everybody'];
+    const severalScopes = new ScriptedReads();
+    severalScopes.answers = [[registered('standing')]];
+    await expect(
+      asACaller(severalScopes, (db) => db.query(ledgerTable, lettersByPages().paginate({ start: 0, end: 2 })))
+    ).rejects.toThrow(/gives several values for 'keeper' at once/);
+    expect(severalScopes.read).toHaveLength(1);
   });
 });

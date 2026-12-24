@@ -37,6 +37,7 @@ import { DuplicateKeyError } from './DuplicateKeyError';
 import { TransactionOptions } from './transaction/TransactionRetryPolicy';
 import { EncryptionDerivedTableRegistry } from './encryption/EncryptionDerivedTableRegistry';
 import { PropertyIndexMaintenance } from './propertyIndex/PropertyIndexMaintenance';
+import { PropertyIndexRead } from './propertyIndex/PropertyIndexRead';
 import { PropertyIndexSchema } from './propertyIndex/PropertyIndexSchema';
 
 /** get `Db` if on server, and `DbService` if on browser */
@@ -265,6 +266,11 @@ export class Db<R extends Record = Record> implements DbService<R> {
   }
 
   async get<T extends R>(table: Table<T>, query: Query<T>, options?: HeldQueryOptions<T>): Promise<T> {
+    // A read by a property takes a window; for one row, a window of one.
+    if (isInstanceOf(query, QueryBuilder) && PropertyIndexRead.namesAProperty(query as QueryBuilder<T>)) {
+      return (await this.queryByAProperty(table, query, options, true))[0];
+    }
+
     return (await this.query(table, query, options))[0];
   }
 
@@ -917,11 +923,43 @@ export class Db<R extends Record = Record> implements DbService<R> {
    */
   async query<T extends R>(table: Table<T>, query: Query<T>, options?: HeldQueryOptions<T>): Promise<T[]> {
     const qb = this.theCodesOwnBuilder(table, query) ?? (await this.builderFor(table, query));
+    // A builder that names a property of a column's JSON value is answered from that column's
+    // property index. Any other builder takes the path below, untouched: the one thing asked of it
+    // is this walk of its parts in memory.
+    if (PropertyIndexRead.namesAProperty(qb)) {
+      return await this.queryByAProperty(table, qb, options, false);
+    }
 
     // Public query interface always runs column queries
     await this.addColumnQueries(table, qb);
 
     return this._query(table, qb, options);
+  }
+
+  /**
+   * A read of rows by a property of a column's JSON value (`ColumnOptions.propertyIndex`,
+   * `PropertyIndexRead`): which rows and in what order are read from the column's index table, as
+   * the system and under that table's own rule, which is run as this Db's caller; the rows
+   * themselves are then read by their ids through this Db's own {@link query}, so the table's auth
+   * block, its column queries and the caller's read options stand on every row answered. The
+   * table's column queries are not added to the caller's builder: its parts are read before them.
+   */
+  private async queryByAProperty<T extends R>(
+    table: Table<T>,
+    query: Query<T>,
+    options: HeldQueryOptions<T> | undefined,
+    oneRow: boolean
+  ): Promise<T[]> {
+    const qb = this.theCodesOwnBuilder(table, query) ?? (await this.builderFor(table, query));
+    if (!this.runAsSystem) {
+      this.auth.canQuery(table);
+    }
+
+    return await new PropertyIndexRead({
+      rows: (ofTable, ofQb, readOptions) => this.query(ofTable as Table<any>, ofQb as any, readOptions),
+      systemRows: (derivedTable, derivedQb) => this.newSystemDb().query(derivedTable, derivedQb as any),
+      addColumnQueries: (ruledTable, ruledQb) => this.addColumnQueries(ruledTable as Table<any>, ruledQb as any),
+    }).rows<T>(table, qb, options, oneRow);
   }
 
   private async _query<T extends R>(table: Table<T>, qb: QueryBuilder, options?: HeldQueryOptions<T>): Promise<T[]> {
