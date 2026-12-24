@@ -179,4 +179,23 @@ describe('QueryBuilder - Sub Query Support', () => {
     const action = () => qb.condition(invalidCondition);
     expect(action).toThrowError(new Error('Must use a new QueryBuilder instance for subquery'));
   });
+
+  test('A query inside a condition names the index of its own table, as the read that holds it does', () => {
+    // A driver's own words for the index a read names (the Spanner shape).
+    const throughIndexExpression = (indexName: string) => `@{FORCE_INDEX=${indexName}}`;
+    const engineers = new QueryBuilder<Employee>(tableName)
+      .throughIndex('Employee_by_department')
+      .select({ fields: ['id'] })
+      .condition({ field: 'department', operator: '=', value: 'Engineering' });
+    const qb = new QueryBuilder<Employee>(tableName)
+      .throughIndex('Employee_by_salary')
+      .condition({ field: 'salary', operator: '>', value: 100 })
+      .condition({ field: 'id', operator: 'IN', value: engineers });
+
+    const result = qb.toSql({ throughIndexExpression, useParams: true, useNamedParams: true });
+    expect(result.sql).toBe(
+      'SELECT * FROM `Employee`@{FORCE_INDEX=Employee_by_salary} WHERE `salary` > @param0 AND `id` IN (SELECT `id` FROM `Employee`@{FORCE_INDEX=Employee_by_department} WHERE `department` = @sq0_param0);'
+    );
+    expect(result.namedParams?.params).toEqual({ param0: 100, sq0_param0: 'Engineering' });
+  });
 });

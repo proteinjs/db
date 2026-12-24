@@ -65,6 +65,11 @@ export type DbDriverQueryStatementConfig = ParameterizationConfig & {
   dateTruncExpression?: (resolvedColumnName: string, unit: 'day' | 'hour' | 'minute') => string;
   /** Driver SQL standing in for a bound param's placeholder, by driver type (`StatementConfig.paramExpression`). */
   paramExpression?: (placeholder: string, type: ParamType) => string;
+  /**
+   * Driver text for the index a read names (`QueryBuilder.throughIndex`), written after the table's
+   * name (`StatementConfig.throughIndexExpression`). A driver that gives none refuses such a read.
+   */
+  throughIndexExpression?: (indexName: string) => string;
 };
 
 export type DbDriverDmlStatementConfig = ParameterizationConfig & {

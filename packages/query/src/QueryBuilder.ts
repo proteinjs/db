@@ -561,6 +561,36 @@ export class QueryBuilder<T = any> {
     return this;
   }
 
+  /**
+   * Names the index this read reads its table through. A read that names none is written exactly as
+   * it always was, and the database chooses its own way in.
+   *
+   * The name is written into the read's statement right after the table's name, through the driver's
+   * `StatementConfig.throughIndexExpression`. A driver that gives no such function has no word for
+   * it: the writer then refuses, and no statement is written. A builder that is a condition's value (a
+   * query inside a query) is written by the same writer, so it names the index of its own table the
+   * same way.
+   *
+   * The name says how rows are reached, never which rows: an update or a delete is not run from a
+   * builder that holds one ({@link saysOnlyWhichRows}). Only the running code names an index: a
+   * builder read from a text that holds one is not rebuilt ({@link rebuiltFrom}).
+   *
+   * @param indexName the index's own name: a plain name (letters, digits and underscores), set into
+   * the statement as text. Named again, the later name stands.
+   */
+  throughIndex(indexName: string): this {
+    const parts: string[] = this.graph.successors(this.rootId) || [];
+    const standing = parts.find(
+      (id) => (this.graph.node(id) as { type?: unknown } | undefined)?.type === 'THROUGH_INDEX'
+    );
+    const id = standing ?? this.generateId();
+    this.graph.setNode(id, { type: 'THROUGH_INDEX', name: indexName });
+    if (standing === undefined) {
+      this.graph.setEdge(this.rootId, id);
+    }
+    return this;
+  }
+
   sort(sortCriteria: SortCriteria<T>[]): this {
     sortCriteria.forEach((criteria) => {
       const id = this.generateId();
@@ -693,6 +723,7 @@ export class QueryBuilder<T = any> {
     const groupBys: string[] = [];
     const bucketSelects: string[] = [];
     let pagination: Pagination | undefined;
+    let throughIndex: string | undefined;
     const sortClauses: string[] = [];
     const paramManager = new StatementParamManager(config);
 
@@ -702,6 +733,9 @@ export class QueryBuilder<T = any> {
       switch (node.type) {
         case 'SELECT':
           select = node;
+          return '';
+        case 'THROUGH_INDEX':
+          throughIndex = QueryBuilder.resultName(node.name, `the name of the index a read reads through`);
           return '';
         case 'AGGREGATE': {
           const aggregateFunction = QueryBuilder.word(node.function, AGGREGATE_FUNCTIONS, 'an aggregate function');
@@ -801,6 +835,14 @@ export class QueryBuilder<T = any> {
     selectParts.push(...bucketSelects, ...aggregates);
     sql += selectParts.length > 0 ? selectParts.join(', ') : '*';
     sql += ` FROM ${config.dbName ? `${QueryBuilder.quoted(config.dbName)}.` : ''}${QueryBuilder.quoted(this.tableName)}`;
+    if (throughIndex !== undefined) {
+      if (!config.throughIndexExpression) {
+        throw new Error(
+          `Query on ${this.tableName} names the index it reads through ('${throughIndex}'), but the driver's statement config provides no throughIndexExpression — no statement was written`
+        );
+      }
+      sql += config.throughIndexExpression(throughIndex);
+    }
 
     if (whereClause.length > 0) {
       sql += ` ${whereClause}`;
