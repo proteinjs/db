@@ -47,7 +47,7 @@ export type TimeBucketUnit = (typeof TIME_BUCKET_UNITS)[number];
 
 export interface LogicalGroup<T> {
   operator: LogicalOperator;
-  children: Array<Condition<T> | LogicalGroup<T>>;
+  children: Array<Condition<T> | PropertyCondition<T> | LogicalGroup<T>>;
 }
 
 export interface Condition<T> {
@@ -56,8 +56,29 @@ export interface Condition<T> {
   value?: T[keyof T] | T[keyof T][] | QueryBuilder | null;
 }
 
+/** What a property of a column that holds JSON is compared with: a property is no column, so its value is typed apart. */
+export type PropertyValue = string | number | boolean | Date | null;
+
+/**
+ * A condition on a PROPERTY of the JSON value a column holds (`{ field: 'facts', property: 'pages',
+ * operator: '>', value: 300 }`), for a column that declares a property index. A text is compared
+ * without regard to case unless `condition`'s third argument says otherwise.
+ *
+ * No statement is written from it: a read of rows through the database library's own query is
+ * answered from the column's property index. Anywhere else (a count, an aggregate, an update's or
+ * a delete's conditions, a query inside a condition) the statement writer refuses it by name.
+ */
+export interface PropertyCondition<T> {
+  field: keyof T;
+  /** A top-level key of the JSON value of `field`. */
+  property: string;
+  operator: Operator;
+  value?: PropertyValue | PropertyValue[];
+}
+
 interface InternalCondition<T> extends Condition<T> {
   empty?: boolean;
+  property?: string;
 }
 
 export interface Aggregate<T> {
@@ -99,6 +120,20 @@ export interface SortCriteria<T> {
    * `[3, 1]` — and each binds with the column's driver type.
    */
   byValues?: T[keyof T][];
+}
+
+/**
+ * An order by a PROPERTY of the JSON value a column holds, for a column that declares a property
+ * index: rows with no value for the property stand last in both directions. As with
+ * {@link PropertyCondition}, no statement is written from it.
+ */
+export interface PropertySort<T> {
+  field: keyof T;
+  /** A top-level key of the JSON value of `field`. */
+  property: string;
+  desc?: boolean;
+  /** Order by these values of the property, in this order, the rows of every other value after them. */
+  byValues?: PropertyValue[];
 }
 
 /**
@@ -305,7 +340,7 @@ export class QueryBuilder<T = any> {
    * @param elements Array of Condition<T> or LogicalGroup<T> to be combined with AND.
    * @returns The instance of the QueryBuilder for chaining.
    */
-  and(elements: Array<Condition<T> | LogicalGroup<T> | QueryBuilder<T>>): this {
+  and(elements: Array<Condition<T> | PropertyCondition<T> | LogicalGroup<T> | QueryBuilder<T>>): this {
     return this.logicalGroup('AND', elements);
   }
 
@@ -314,7 +349,7 @@ export class QueryBuilder<T = any> {
    * @param elements Array of Condition<T> or LogicalGroup<T> to be combined with OR.
    * @returns The instance of the QueryBuilder for chaining.
    */
-  or(elements: Array<Condition<T> | LogicalGroup<T> | QueryBuilder<T>>): this {
+  or(elements: Array<Condition<T> | PropertyCondition<T> | LogicalGroup<T> | QueryBuilder<T>>): this {
     return this.logicalGroup('OR', elements);
   }
 
@@ -327,7 +362,7 @@ export class QueryBuilder<T = any> {
    */
   logicalGroup(
     operator: LogicalOperator,
-    elements: Array<Condition<T> | LogicalGroup<T> | QueryBuilder<T>>,
+    elements: Array<Condition<T> | PropertyCondition<T> | LogicalGroup<T> | QueryBuilder<T>>,
     parentId?: string
   ): this {
     const logger = new Logger({
@@ -378,17 +413,20 @@ export class QueryBuilder<T = any> {
 
   /**
    * Builds a condition.
-   * @param condition Condition object, contains field, operator, and optional value.
+   * @param condition Condition object, contains field, operator, and optional value. One that names a
+   * `property` is a condition on a property of the JSON value of `field` ({@link PropertyCondition}).
    * @param parentId Used to set the condition's parent.
-   * @param caseSensitive Used only for querying a string column. Defaults to true.
+   * @param caseSensitive Used only for a text. Left out, a column's text is compared exactly, as it
+   * always was, and a property's text without regard to case.
    * @returns
    */
-  condition(condition: Condition<T>, parentId?: string, caseSensitive: boolean = true): this {
+  condition(condition: Condition<T> | PropertyCondition<T>, parentId?: string, caseSensitive?: boolean): this {
     if (condition.value === this) {
       throw new Error(`Must use a new QueryBuilder instance for subquery`);
     }
 
-    const resolvedCondition = this.normalizeCondition(condition, caseSensitive);
+    const namesAProperty = (condition as PropertyCondition<T>).property !== undefined;
+    const resolvedCondition = this.normalizeCondition(condition as Condition<T>, caseSensitive ?? !namesAProperty);
 
     const logger = new Logger({
       name: `${this.constructor.name}.condition`,
@@ -610,7 +648,7 @@ export class QueryBuilder<T = any> {
     return this;
   }
 
-  sort(sortCriteria: SortCriteria<T>[]): this {
+  sort(sortCriteria: Array<SortCriteria<T> | PropertySort<T>>): this {
     sortCriteria.forEach((criteria) => {
       const id = this.generateId();
       this.graph.setNode(id, { type: 'SORT', criteria });
@@ -658,6 +696,7 @@ export class QueryBuilder<T = any> {
       const node: any = this.graph.node(nodeId);
       switch (node.type) {
         case 'CONDITION': {
+          QueryBuilder.noPropertyIsWritten(this.tableName, node, 'a condition');
           QueryBuilder.word(node.operator, OPERATORS, `a condition's operator`);
           const resolvedFieldName =
             node.field && config.resolveFieldName ? config.resolveFieldName(this.tableName, node.field) : node.field;
@@ -822,6 +861,7 @@ export class QueryBuilder<T = any> {
           pagination = QueryBuilder.page(node);
           return '';
         case 'SORT': {
+          QueryBuilder.noPropertyIsWritten(this.tableName, node.criteria, 'a sort');
           const { field, desc, byValues } = node.criteria;
           const resolvedSortFieldName = QueryBuilder.quoted(
             config.resolveFieldName ? config.resolveFieldName(this.tableName, field) : field
@@ -931,6 +971,27 @@ export class QueryBuilder<T = any> {
     const itsConditions = whereClause.length > 0 ? ` AND ${whereClause.slice('WHERE '.length)}` : '';
     const sql = `SELECT 1 FROM ${this.tableWritten(config, depth)} WHERE ${column} = ${outerColumn}${itsConditions};`;
     return { sql, ...paramManager.getParams() };
+  }
+
+  /**
+   * A part that names a property of a column's JSON value is never written into a statement: a
+   * statement names columns. A read of rows through the database library's own query takes such
+   * parts off its builder and answers them from the column's property index, so one that reaches a
+   * writer is one nothing answers: a count, an aggregate, an update's or a delete's conditions, or
+   * a query inside a condition.
+   */
+  private static noPropertyIsWritten(
+    tableName: string,
+    part: { field?: unknown; property?: unknown } | undefined,
+    where: string
+  ): void {
+    if (part?.property === undefined) {
+      return;
+    }
+
+    throw new Error(
+      `Query on ${tableName} names the property '${String(part.property)}' of '${String(part.field)}' in ${where}: a property is answered by a read of rows through the database library's query alone, never by a count, an aggregate, an update's or a delete's conditions or a query inside a condition — no statement was written`
+    );
   }
 
   /** A word that is set into a statement as text: one the language declares. */
@@ -1085,6 +1146,11 @@ export class QueryBuilder<T = any> {
 
     switch (type) {
       case 'CONDITION': {
+        if (own(description, 'property') !== undefined) {
+          throw QueryBuilder.notAQuery(
+            'a condition of it names a property of a column, which only the running code names'
+          );
+        }
         const condition: { type: string; [field: string]: any } = {
           field: text(own(description, 'field'), `a condition's field`),
           operator: QueryBuilder.word(own(description, 'operator'), OPERATORS, `a condition's operator`),
@@ -1136,6 +1202,9 @@ export class QueryBuilder<T = any> {
         };
       case 'SORT': {
         const sort = own(description, 'criteria');
+        if (own(sort, 'property') !== undefined) {
+          throw QueryBuilder.notAQuery('a sort of it names a property of a column, which only the running code names');
+        }
         const criteria: { [field: string]: any } = { field: text(own(sort, 'field'), `a sort's field`) };
         const desc = own(sort, 'desc');
         if (desc !== undefined) {
