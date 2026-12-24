@@ -37,6 +37,7 @@ import { DuplicateKeyError } from './DuplicateKeyError';
 import { TransactionOptions } from './transaction/TransactionRetryPolicy';
 import { EncryptionDerivedTableRegistry } from './encryption/EncryptionDerivedTableRegistry';
 import { PropertyIndexMaintenance } from './propertyIndex/PropertyIndexMaintenance';
+import { PropertyIndexSchema } from './propertyIndex/PropertyIndexSchema';
 
 /** get `Db` if on server, and `DbService` if on browser */
 export const getDb = <R extends Record = Record>() =>
@@ -663,14 +664,18 @@ export class Db<R extends Record = Record> implements DbService<R> {
     // watchers left them, not of the ids read first: a row a watcher kept from the delete stands,
     // and keeps its index rows.
     const indexRows = this.declaresPropertyIndex(table) ? new PropertyIndexMaintenance() : undefined;
-    const recordDeleteCount = await this.withRowAndItsIndexRows(!!indexRows, undefined, async () => {
+    // Rows that are the kinds of a declaring table's rows (its kind column refers to this table):
+    // the properties indexed for those kinds leave in the same commit, and nothing else of them.
+    const kindsOf = new PropertyIndexSchema().declaringColumnsWhoseKindsAreRowsOf(table.name);
+    const oneCommit = !!indexRows || kindsOf.length > 0;
+    const recordDeleteCount = await this.withRowAndItsIndexRows(oneCommit, undefined, async () => {
       const count = await this.dbDriver.runDml(generateDelete, this.transactionForDriver());
+      const deletedIds = recordsToDelete.map((record) => record.id);
       if (indexRows) {
-        await indexRows.afterDelete(
-          table,
-          recordsToDelete.map((record) => record.id),
-          this.newSystemDb()
-        );
+        await indexRows.afterDelete(table, deletedIds, this.newSystemDb());
+      }
+      if (kindsOf.length > 0) {
+        await new PropertyIndexMaintenance().afterDeleteOfKinds(kindsOf, deletedIds, this.newSystemDb());
       }
       return count;
     });
@@ -1463,7 +1468,8 @@ export class Db<R extends Record = Record> implements DbService<R> {
 
   /**
    * Runs a row's own statement and the upkeep of its index rows (`ColumnOptions.propertyIndex`,
-   * `PropertyIndexMaintenance`) as ONE commit: `body` holds both, and nothing else.
+   * `PropertyIndexMaintenance`) as ONE commit: `body` holds both, and nothing else. A delete of
+   * rows that are kinds runs the same way with the properties indexed for those kinds.
    *
    * Inside a transaction the body rides it. Outside one, and for a write its index rows are
    * `indexed` by, a transaction is opened around the body alone, through a fresh instance as the

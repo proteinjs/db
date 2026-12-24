@@ -19,8 +19,9 @@ export type PropertyIndexInclude = string | { column: string; desc?: boolean };
  *
  * From the declaration the library makes two tables of its own, with the table that declares
  * (`PropertyIndexSchema`): the index table, one row for one property of one row, and the
- * properties table, which says which properties are indexed (`PropertyIndex.add`). It keeps a
- * row's index rows in one transaction with the row at every insert, update and delete
+ * properties table, which says which properties are indexed (`PropertyIndex.add`): a property is
+ * indexed for its kind as a whole, whoever the rows of that kind belong to. It keeps a row's
+ * index rows in one transaction with the row at every insert, update and delete
  * (`PropertyIndexMaintenance`). A table that declares nothing is written exactly as before.
  *
  * What a declarer has to know:
@@ -37,17 +38,20 @@ export type PropertyIndexInclude = string | { column: string; desc?: boolean };
 export type PropertyIndexDeclaration = {
   /**
    * The column of the same row that says which properties its JSON holds, by its property name.
-   * Properties are indexed for one kind at a time. A table whose rows all hold the same properties
-   * names none.
+   * Properties are indexed for one kind at a time, and the table declares an index led by this
+   * column, which a fill walks. Where it is a reference to a table of kinds, a delete of a kind's
+   * row takes the properties indexed for that kind with it. A table whose rows all hold the same
+   * properties names none.
    */
   kind?: string;
   /**
    * The function that makes a table of a kind: handed a table's own columns, it answers them with
-   * the record's columns and the kind's (a scoped table's function, for one). Both of the index's
-   * tables are made through it, so they are tables of that kind, with its columns and its read
-   * rule: each column the function adds is copied onto an index row from the row's own column of
-   * the same stored name. Left out, both are plain record tables, which a table whose reads are
-   * narrowed for a caller (a column's `addToQuery`) may not ask for.
+   * the record's columns and the kind's (a scoped table's function, or a shared table's, for one).
+   * The index table is made through it, so it is a table of that kind, with its columns and its
+   * read rule: each column the function adds is copied onto an index row from the row's own
+   * column of the same stored name, as the row holds it. Left out, the index table is a plain
+   * record table, which a table whose reads are narrowed for a caller (a column's `addToQuery`)
+   * may not ask for. The properties table is a plain record table either way.
    */
   columns?: (columns: any) => PropertyIndexColumns;
   /** Columns of the row copied onto each index row, so a read narrows and orders by them from the index alone. */

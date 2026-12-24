@@ -38,8 +38,8 @@ export interface PropertyIndexRow extends Record {
 export type IndexedPropertyState = 'building' | 'standing' | 'removing';
 
 /**
- * One row of the properties table: a property that is indexed for the rows of one kind. Beside
- * these columns it holds the kind's own columns, which say whose rows.
+ * One row of the properties table: a property that is indexed for the rows of one kind. It
+ * belongs to its kind as a whole: it says nothing of whose a row is.
  */
 export interface IndexedProperty extends Record {
   kind: string;
@@ -58,8 +58,8 @@ export type PropertyIndexShape = {
   /** The declaring table's column that says a row's kind, by its property name; absent when it names none. */
   kind?: string;
   /**
-   * The kind's columns an index row copies from its row: the property of the two derived tables,
-   * and the declaring table's property of the same stored name.
+   * The columns of the table's kind (`PropertyIndexDeclaration.columns`) an index row copies from
+   * its row: the index table's property, and the declaring table's property of the same stored name.
    */
   scoping: { derived: string; base: string }[];
   /** The included columns: the declaring table's property, and the property of its copy on the index table. */
@@ -81,9 +81,11 @@ export class PropertyIndexDeclarationError extends Error {
  * tables it asks for are made from it and registered with the library's derived tables, so they
  * are found by name (`tableByName`) and created with the table that declares (`TableManager`).
  *
- * Both are made through the function the declaration hands (`PropertyIndexDeclaration.columns`),
- * so they are tables of that kind, and with no auth block: no caller reaches them, only the
- * library's own system code.
+ * The index table is made through the function the declaration hands
+ * (`PropertyIndexDeclaration.columns`), so it is a table of that kind: its rows carry the kind's
+ * own columns, copied from the row. The properties table is one plain record table, keyed by the
+ * kind and the property: a property is indexed for its kind as a whole. Neither has an auth
+ * block: no caller reaches them, only the library's own system code.
  *
  * `ensureSchema` is idempotent and runs wherever a declaring table is used: the schema sync, the
  * lookup of a table by name, and the write path.
@@ -94,6 +96,8 @@ export class PropertyIndexSchema {
   /** The width of an index row's text value: a property's text is folded and cut to it (`PropertyIndexValues`). */
   static readonly TEXT_WIDTH = 255;
   private static readonly SHAPES_MARKER = '__propertyIndexShapes';
+  /** For each table's name, the declaring columns whose rows' kinds are rows of it. Derived once for a process. */
+  private static declaringByKindsTable: Map<string, { table: Table<any>; column: string }[]> | undefined;
   private static readonly ID_WIDTH = 36;
   private static readonly KIND_WIDTH_OF_A_NUMBER = 32;
 
@@ -151,6 +155,39 @@ export class PropertyIndexSchema {
     }
 
     return derived;
+  }
+
+  /**
+   * The declaring columns whose rows' kinds are rows of the table named `tableName`: each declaring
+   * column, of a table declared in source, whose kind column is a reference to that table. A
+   * delete of such rows takes their kinds' rows of the properties table with it (`Db.delete`).
+   *
+   * Table definitions are static for a process, so the answer is derived once, on first use, from
+   * the declared tables' column options in memory, as the reverse-cascade edges are. A kind column
+   * that is no reference is in no answer: its kinds are rows of no table.
+   */
+  declaringColumnsWhoseKindsAreRowsOf(tableName: string): { table: Table<any>; column: string }[] {
+    if (!PropertyIndexSchema.declaringByKindsTable) {
+      const byKindsTable = new Map<string, { table: Table<any>; column: string }[]>();
+      for (const table of getTables()) {
+        for (const column of this.declaringColumns(table)) {
+          const declaration = (table.columns as any)[column].options.propertyIndex as PropertyIndexDeclaration;
+          const kindColumn = declaration.kind !== undefined ? (table.columns as any)[declaration.kind] : undefined;
+          // A reference column, told by its members as the reverse-cascade edges tell one.
+          if (kindColumn?.constructor?.name !== 'ReferenceColumn' || typeof kindColumn.referenceTable !== 'string') {
+            continue;
+          }
+
+          byKindsTable.set(kindColumn.referenceTable, [
+            ...(byKindsTable.get(kindColumn.referenceTable) ?? []),
+            { table, column },
+          ]);
+        }
+      }
+      PropertyIndexSchema.declaringByKindsTable = byKindsTable;
+    }
+
+    return PropertyIndexSchema.declaringByKindsTable.get(tableName) ?? [];
   }
 
   indexTableName(table: Table<any>, columnPropertyName: string): string {
@@ -220,7 +257,6 @@ export class PropertyIndexSchema {
     const indexTableName = this.indexTableName(table, columnPropertyName);
     const propertiesTableName = this.propertiesTableName(table, columnPropertyName);
     const ownIndexColumns = this.ownIndexColumns(kindColumn, copies);
-    const ownPropertiesColumns = this.ownPropertiesColumns(kindColumn);
 
     const kindsColumns = this.kindsColumns(declaration);
     const scoping: { derived: string; base: string }[] = [];
@@ -228,9 +264,9 @@ export class PropertyIndexSchema {
       const column = kindsColumns[prop];
       const meets = (own: { [prop: string]: Column<any, any> }) =>
         Object.keys(own).some((ownProp) => ownProp === prop || own[ownProp].name === column.name);
-      if (meets(ownIndexColumns) || meets(ownPropertiesColumns)) {
+      if (meets(ownIndexColumns)) {
         refuse(
-          `the kind's column '${prop}' ('${column.name}') meets a column the library gives its own tables; hand a function whose columns are named otherwise`
+          `the kind's column '${prop}' ('${column.name}') meets a column the library gives its index table; hand a function whose columns are named otherwise`
         );
       }
 
@@ -247,13 +283,10 @@ export class PropertyIndexSchema {
       }
     }
 
-    const leading = [
-      ...scoping.map((copied) => copied.base),
-      ...(declaration.kind !== undefined ? [declaration.kind] : []),
-    ];
-    if (leading.length > 0 && !table.indexes.some((index) => this.leads(index.columns as string[], leading))) {
+    // A property is indexed for its kind as a whole, so a fill walks the rows of one kind, whoever they belong to.
+    if (declaration.kind !== undefined && !table.indexes.some((index) => index.columns[0] === declaration.kind)) {
       refuse(
-        `the table declares no index led by ${leading.join(', ')}, so the fill of a newly added property would read every row of the table`
+        `the table declares no index led by ${declaration.kind}, so the fill of a newly added property would read every row of the table`
       );
     }
 
@@ -265,19 +298,22 @@ export class PropertyIndexSchema {
       }
     }
 
-    // A table of the kind: the function's columns around the library's own, or a plain record table.
-    const make = (own: { [prop: string]: Column<any, any> }): any =>
-      declaration.columns ? declaration.columns(own) : withRecordColumns<any>(own);
-    const propertiesKey = ['kind', ...scoping.map((copied) => copied.derived), 'property'];
+    // The index table is a table of the kind: the function's columns around the library's own, or a
+    // plain record table. The properties table is a plain record table whatever the kind.
+    const plain = (own: { [prop: string]: Column<any, any> }): any => withRecordColumns<any>(own);
+    const ofTheKind = (own: { [prop: string]: Column<any, any> }): any =>
+      declaration.columns ? declaration.columns(own) : plain(own);
     return {
       column: columnPropertyName,
       declaration,
-      indexTable: this.derivedTable<PropertyIndexRow>(indexTableName, make(ownIndexColumns), [
+      indexTable: this.derivedTable<PropertyIndexRow>(indexTableName, ofTheKind(ownIndexColumns), [
         { columns: ['rowId'], name: `${indexTableName}_row` },
       ]),
-      propertiesTable: this.derivedTable<IndexedProperty>(propertiesTableName, make(ownPropertiesColumns), [
-        { columns: propertiesKey as (keyof IndexedProperty)[], name: `${propertiesTableName}_unique`, unique: true },
-      ]),
+      propertiesTable: this.derivedTable<IndexedProperty>(
+        propertiesTableName,
+        plain(this.ownPropertiesColumns(kindColumn)),
+        [{ columns: ['kind', 'property'], name: `${propertiesTableName}_unique`, unique: true }]
+      ),
       kind: declaration.kind,
       scoping,
       included: copies.map(({ base, copy }) => ({ base, copy })),
@@ -318,7 +354,7 @@ export class PropertyIndexSchema {
 
   /**
    * The columns the declaration's function adds of its own: what it answers for no columns, less
-   * the record's. They are the kind's columns, which say whose a row is.
+   * the record's. They are the columns of the table's kind, which say whose a row is.
    */
   private kindsColumns(declaration: PropertyIndexDeclaration): { [prop: string]: Column<any, any> } {
     if (!declaration.columns) {
@@ -387,16 +423,6 @@ export class PropertyIndexSchema {
     }
 
     return PropertyIndexSchema.KIND_WIDTH_OF_A_NUMBER;
-  }
-
-  /** Whether an index's first columns are exactly `leading`, in any order among themselves. */
-  private leads(indexColumns: string[], leading: string[]): boolean {
-    if (indexColumns.length < leading.length) {
-      return false;
-    }
-
-    const first = indexColumns.slice(0, leading.length);
-    return leading.every((prop) => first.includes(prop));
   }
 
   private storedName(table: Table<any>, columnPropertyName: string): string {

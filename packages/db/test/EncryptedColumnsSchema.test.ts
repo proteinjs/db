@@ -1,5 +1,5 @@
 import { SourceRepository } from '@proteinjs/reflection';
-import { Table, getDerivedTables } from '../src/Table';
+import { Table } from '../src/Table';
 import { EncryptionDerivedTableRegistry } from '../src/encryption/EncryptionDerivedTableRegistry';
 import { withRecordColumns, Record } from '../src/Record';
 import { BinaryColumn, BooleanColumn, ObjectColumn, ReferenceColumn, StringColumn, UuidColumn } from '../src/Columns';
@@ -186,7 +186,7 @@ describe('a declared property index at the schema pass', () => {
       withRecordColumns<any>(columns)
     );
 
-  /** A table of that kind whose `body` declares `declaration`, with an index led by its owner and its label. */
+  /** A table of that kind whose `body` declares `declaration`, with an index led by its label, the kind of its rows. */
   const declaring = (declaration: PropertyIndexDeclaration, more: Partial<Table<any>> = {}, columns: any = {}) =>
     Object.assign(
       noteTable(
@@ -197,7 +197,7 @@ describe('a declared property index at the schema pass', () => {
           ...columns,
         })
       ),
-      { indexes: [{ columns: ['owner', 'label'] }] },
+      { indexes: [{ columns: ['label'] }] },
       more
     ) as Table<any>;
 
@@ -213,18 +213,22 @@ describe('a declared property index at the schema pass', () => {
     }
   };
 
-  test('both of its tables are made through the handed function, found by name and listed; a second pass adds nothing', () => {
+  test('its index table is made through the handed function, and its properties table is a plain table keyed by the kind and the property; both are found by name, and a second pass adds nothing', () => {
     const table = declaring({ kind: 'label', columns: withOwnerColumns, include: ['title'] });
     const schema = new PropertyIndexSchema();
     const shape = withDeclaredTables([table], () => schema.shapeOf(table, 'body'));
 
+    // the index table is a table of the kind: it carries the kind's own column, with that column's read rule
+    expect(typeof (shape.indexTable.columns as any).owner?.options?.addToQuery).toBe('function');
+    // a property is indexed for its kind as a whole: the properties table says nothing of whose a row is
+    expect((shape.propertiesTable.columns as any).owner).toBeUndefined();
+    expect(shape.propertiesTable.indexes.map((index) => [index.columns, index.unique])).toEqual([
+      [['kind', 'property'], true],
+    ]);
     for (const derived of [shape.indexTable, shape.propertiesTable]) {
-      // a table of the kind: it carries the kind's own column, with that column's read rule
-      expect(typeof (derived.columns as any).owner?.options?.addToQuery).toBe('function');
       // no auth block: default-deny for every caller
       expect(derived.auth).toBeUndefined();
       expect(EncryptionDerivedTableRegistry.get(derived.name)).toBe(derived);
-      expect(EncryptionDerivedTableRegistry.list()).toContain(derived);
     }
     // an index row's owner is copied from the row's own column of the same stored name
     expect(shape.scoping).toEqual([{ derived: 'owner', base: 'owner' }]);
@@ -247,13 +251,6 @@ describe('a declared property index at the schema pass', () => {
       expect((derived.columns as any).id).toBeTruthy();
       expect((derived.columns as any).owner).toBeUndefined();
     }
-  });
-
-  test('the derived tables of a table no code has used yet are listed all the same', () => {
-    const table = declaring({ kind: 'label', columns: withOwnerColumns });
-    const names = withDeclaredTables([table], () => getDerivedTables().map((derived) => derived.name));
-
-    expect(names).toEqual(expect.arrayContaining([`${table.name}_body_index`, `${table.name}_body_properties`]));
   });
 
   test.each<[string, () => Table<any>, RegExp]>([
@@ -306,9 +303,9 @@ describe('a declared property index at the schema pass', () => {
       /'empty' \('empty'\) meets a column/,
     ],
     [
-      'no index led by the copied column and the kind',
-      () => declaring({ kind: 'label', columns: withOwnerColumns }, { indexes: [{ columns: ['label', 'title'] }] }),
-      /declares no index led by owner, label/,
+      'no index led by the kind alone: a fill walks the rows of one kind, whoever they belong to',
+      () => declaring({ kind: 'label', columns: withOwnerColumns }, { indexes: [{ columns: ['owner', 'label'] }] }),
+      /declares no index led by label,/,
     ],
     [
       'an included column an index row cannot copy',

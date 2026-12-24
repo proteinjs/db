@@ -5,16 +5,6 @@ import { moment } from '../opt/moment';
 import { IndexedProperty, PropertyIndexRow, PropertyIndexSchema, PropertyIndexShape } from './PropertyIndexSchema';
 import { PropertyIndexValues } from './PropertyIndexValues';
 
-/** Of which kind a row is and whose: what the properties table is asked by, and what an index row copies. */
-type RowKey = {
-  kind: string;
-  /**
-   * For each column of the kind that is copied from the row, by the derived tables' property: the
-   * stored value, and the value as a row of a derived table holds it.
-   */
-  owner: { prop: string; stored: unknown; field: unknown }[];
-};
-
 /**
  * The upkeep of a declaring table's index rows (`ColumnOptions.propertyIndex`): `Db` calls it by
  * name right after a row's own statement, at every insert, update and delete, inside one
@@ -24,29 +14,33 @@ type RowKey = {
  *
  * It has two routines and no third:
  *
- * - AGREE makes the index rows of some rows agree with the properties table: for each row's kind
- *   and owner it reads the properties that are indexed, makes the index rows the rows should hold
+ * - AGREE makes the index rows of some rows agree with the properties table: for each kind among
+ *   the rows it reads the properties that are indexed, makes the index rows the rows should hold
  *   and writes what differs from the ones they hold. Used at an insert, at an update that names
- *   the kind's column or a column that says whose the row is, and by a fill (`PropertyIndex`).
+ *   the kind's column, and by a fill (`PropertyIndex`).
  * - FOLLOW keeps the index rows a row already holds in step with an update that names the JSON
- *   column or an included column. Each index row holds its property's name and type, so no read of
- *   the properties table is needed: a row with no index row has no indexed property, or a fill has
- *   not reached it yet and will read its committed value.
+ *   column, an included column or a column that says whose the row is. Each index row holds its
+ *   property's name and type, and a property is indexed for its kind as a whole, so no read of the
+ *   properties table is needed: a row with no index row has no indexed property, or a fill has not
+ *   reached it yet and will read its committed value.
  *
- * An index row's columns that say whose it is are copied from the row's own columns of the same
- * stored names, never read from the session: a row the system writes for someone is that
- * someone's. A value that does not fit its property's type is written as no value; a save is never
- * refused for what a property holds.
+ * An index row's columns that say whose it is are the row's own values of the columns of the same
+ * stored names, handed as the row holds them (a reference with its table), never read from the
+ * session: a row one person writes inside what is another's is that other's. A value that does not
+ * fit its property's type is written as no value; a save is never refused for what a property holds.
+ *
+ * Beside a row's index rows it keeps one more thing in step: when rows that are kinds are deleted,
+ * the properties indexed for those kinds leave with them (`afterDeleteOfKinds`).
  */
 export class PropertyIndexMaintenance {
   private schema = new PropertyIndexSchema();
   private values = new PropertyIndexValues();
 
-  /** Whether an insert of `rows` can have index rows at all: one of them says its kind and whose it is. */
+  /** Whether an insert of `rows` can have index rows at all: one of them says its kind. */
   async concernsInsert(table: Table<any>, rows: any[]): Promise<boolean> {
     for (const shape of this.schema.shapesOf(table)) {
       for (const row of rows) {
-        if (await this.keyOf(table, shape, row)) {
+        if ((await this.kindOf(table, shape, row)) !== undefined) {
           return true;
         }
       }
@@ -102,9 +96,38 @@ export class PropertyIndexMaintenance {
   }
 
   /**
+   * The properties indexed for deleted kinds go with them. `declaring` is each declaring column
+   * whose rows' kinds are rows of the table just deleted from
+   * (`PropertyIndexSchema.declaringColumnsWhoseKindsAreRowsOf`), and `kindIds` the deleted rows.
+   * One statement for each, on the properties table alone: the index rows of rows of a deleted
+   * kind stay with their rows, and leave with them.
+   */
+  async afterDeleteOfKinds(
+    declaring: { table: Table<any>; column: string }[],
+    kindIds: string[],
+    systemDb: Db<any>
+  ): Promise<void> {
+    if (kindIds.length === 0) {
+      return;
+    }
+
+    for (const { table, column } of declaring) {
+      const propertiesTable = this.schema.shapeOf(table, column).propertiesTable;
+      await systemDb.deleteDerivedRows(
+        propertiesTable,
+        new QueryBuilder<IndexedProperty>(propertiesTable.name).condition({
+          field: 'kind',
+          operator: 'IN',
+          value: kindIds as any,
+        })
+      );
+    }
+  }
+
+  /**
    * AGREE for rows read again by their ids, in the transaction of the caller: what an update that
-   * changes a row's kind or owner needs, and what each batch of a fill runs. A row that is gone by
-   * now is not in the read and gets no index row.
+   * changes a row's kind needs, and what each batch of a fill runs. A row that is gone by now is
+   * not in the read and gets no index row.
    */
   async agreeById(table: Table<any>, shape: PropertyIndexShape, rowIds: string[], systemDb: Db<any>): Promise<void> {
     const rows = await systemDb.query(
@@ -123,27 +146,29 @@ export class PropertyIndexMaintenance {
     nothingStands: boolean
   ): Promise<void> {
     const wanted: any[] = [];
-    const propertiesByKey = new Map<string, IndexedProperty[]>();
+    const propertiesByKind = new Map<string, IndexedProperty[]>();
     for (const row of rows) {
-      const key = await this.keyOf(table, shape, row);
-      if (!key) {
+      const kind = await this.kindOf(table, shape, row);
+      if (kind === undefined) {
         continue;
       }
 
-      // One read of the properties table for each kind and owner among the rows.
-      const sameKey = JSON.stringify([key.kind, ...key.owner.map((owner) => owner.stored)]);
-      let properties = propertiesByKey.get(sameKey);
+      // One read of the properties table for each kind among the rows.
+      let properties = propertiesByKind.get(kind);
       if (!properties) {
-        properties = await this.indexedProperties(shape, key, systemDb);
-        propertiesByKey.set(sameKey, properties);
+        properties = await this.indexedProperties(shape, kind, systemDb);
+        propertiesByKind.set(kind, properties);
       }
       if (properties.length === 0) {
         continue;
       }
 
-      const copies = await this.copiesOf(table, shape, row, shape.included);
+      const copies = {
+        ...this.scopingOf(row, shape.scoping),
+        ...(await this.copiesOf(table, shape, row, shape.included)),
+      };
       for (const property of properties) {
-        wanted.push(this.indexRowOf(shape, row, key, property, copies));
+        wanted.push(this.indexRowOf(shape, row, kind, property, copies));
       }
     }
 
@@ -209,11 +234,13 @@ export class PropertyIndexMaintenance {
       return;
     }
 
+    // What the payload names of the columns an index row copies: rewritten on the rows' index rows, by the row.
+    const scoping = shape.scoping.filter((copied) => typeof payload[copied.base] !== 'undefined');
     const named = shape.included.filter((included) => typeof payload[included.base] !== 'undefined');
-    if (named.length > 0) {
+    if (scoping.length > 0 || named.length > 0) {
       await systemDb.update(
         shape.indexTable,
-        await this.copiesOf(table, shape, payload, named),
+        { ...this.scopingOf(payload, scoping), ...(await this.copiesOf(table, shape, payload, named)) },
         this.byRows(shape, rowIds)
       );
     }
@@ -233,31 +260,34 @@ export class PropertyIndexMaintenance {
   /** Which routine an update's payload asks for, for one declaring column; undefined when it names nothing of it. */
   private routineFor(shape: PropertyIndexShape, payload: any): 'agree' | 'follow' | undefined {
     const names = (prop: string | undefined) => prop !== undefined && typeof payload[prop] !== 'undefined';
-    if (names(shape.kind) || shape.scoping.some((copied) => names(copied.base))) {
+    // Only a row's kind says which properties it is indexed by, so only a payload that names it reads them again.
+    if (names(shape.kind)) {
       return 'agree';
     }
 
-    if (names(shape.column) || shape.included.some((included) => names(included.base))) {
+    if (
+      names(shape.column) ||
+      shape.included.some((included) => names(included.base)) ||
+      shape.scoping.some((copied) => names(copied.base))
+    ) {
       return 'follow';
     }
 
     return undefined;
   }
 
-  /** The properties indexed for a kind and an owner: the ones building or standing. One being removed is not named. */
+  /** The properties indexed for a kind: the ones building or standing. One being removed is not named. */
   private async indexedProperties(
     shape: PropertyIndexShape,
-    key: RowKey,
+    kind: string,
     systemDb: Db<any>
   ): Promise<IndexedProperty[]> {
-    const qb = new QueryBuilder<IndexedProperty>(shape.propertiesTable.name)
-      .condition({ field: 'kind', operator: '=', value: key.kind })
-      .condition({ field: 'state', operator: 'IN', value: ['building', 'standing'] as any });
-    for (const owner of key.owner) {
-      qb.condition({ field: owner.prop as keyof IndexedProperty, operator: '=', value: owner.stored as any });
-    }
-
-    return await systemDb.query(shape.propertiesTable, qb);
+    return await systemDb.query(
+      shape.propertiesTable,
+      new QueryBuilder<IndexedProperty>(shape.propertiesTable.name)
+        .condition({ field: 'kind', operator: '=', value: kind })
+        .condition({ field: 'state', operator: 'IN', value: ['building', 'standing'] as any })
+    );
   }
 
   private async standingOf(
@@ -277,20 +307,15 @@ export class PropertyIndexMaintenance {
   }
 
   /** The index row a row should hold for one indexed property. */
-  private indexRowOf(shape: PropertyIndexShape, row: any, key: RowKey, property: IndexedProperty, copies: any): any {
-    const indexRow: any = {
+  private indexRowOf(shape: PropertyIndexShape, row: any, kind: string, property: IndexedProperty, copies: any): any {
+    return {
       rowId: row.id,
-      kind: key.kind,
+      kind,
       property: property.property,
       propertyType: property.propertyType,
       ...this.values.of(property.propertyType, this.propertyValue(row[shape.column], property.property)),
       ...copies,
     };
-    for (const owner of key.owner) {
-      indexRow[owner.prop] = owner.field;
-    }
-
-    return indexRow;
   }
 
   /** The fields of `draft` that differ from the index row that stands, or undefined when none does. */
@@ -327,31 +352,31 @@ export class PropertyIndexMaintenance {
   }
 
   /**
-   * Of which kind a row is and whose, read from the row's own columns; undefined when the row says
-   * no kind where the declaration names one, or leaves a copied column empty: such a row has no
-   * index row.
+   * Of which kind a row is, read from the row's own column and written as a text; undefined when
+   * the row says no kind where the declaration names one: such a row has no index row.
    */
-  private async keyOf(table: Table<any>, shape: PropertyIndexShape, row: any): Promise<RowKey | undefined> {
-    const isEmpty = (stored: unknown) => stored === undefined || stored === null || stored === '';
-    let kind = PropertyIndexSchema.NO_KIND;
-    if (shape.kind !== undefined) {
-      const stored = await this.stored(table, shape.kind, row[shape.kind]);
-      if (isEmpty(stored)) {
-        return undefined;
-      }
-      kind = String(stored);
+  private async kindOf(table: Table<any>, shape: PropertyIndexShape, row: any): Promise<string | undefined> {
+    if (shape.kind === undefined) {
+      return PropertyIndexSchema.NO_KIND;
     }
 
-    const owner: RowKey['owner'] = [];
-    for (const { derived, base } of shape.scoping) {
-      const stored = await this.stored(table, base, row[base]);
-      if (isEmpty(stored)) {
-        return undefined;
-      }
-      owner.push({ prop: derived, stored, field: await this.field(shape.indexTable, derived, stored) });
+    const stored = await this.stored(table, shape.kind, row[shape.kind]);
+    return stored === undefined || stored === null || stored === '' ? undefined : String(stored);
+  }
+
+  /**
+   * What an index row holds in `scoping` columns, the ones that say whose it is: `source`'s own
+   * values (a row's, or an update's payload's), as it holds them. The column on the index table is
+   * made by the same function as the row's own, so a reference is handed with its table, as a
+   * column that keeps the table's name beside it asks.
+   */
+  private scopingOf(source: any, scoping: PropertyIndexShape['scoping']): any {
+    const copies: any = {};
+    for (const { derived, base } of scoping) {
+      copies[derived] = source[base] ?? null;
     }
 
-    return { kind, owner };
+    return copies;
   }
 
   /** The copies an index row holds of `included` columns, read from `source` (a row, or an update's payload). */
