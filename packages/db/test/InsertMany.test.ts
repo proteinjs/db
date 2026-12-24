@@ -7,6 +7,7 @@ import {
   PropertyIndexRead,
   PropertyNotIndexedError,
 } from '../src/propertyIndex/PropertyIndexRead';
+import { PropertyIndex } from '../src/propertyIndex/PropertyIndex';
 import { Table, tableByName } from '../src/Table';
 import { Record, RecordSerializer, withRecordColumns } from '../src/Record';
 import { BooleanColumn, ObjectColumn, ReferenceArrayColumn, StringColumn } from '../src/Columns';
@@ -1609,5 +1610,75 @@ describe('a read by a property, by what is sent', () => {
     ]);
     expect(reached.bound[3]).toContain('done');
     expect(reached.bound[3]).not.toContain('to do');
+  });
+
+  test('a window of a fill, and of a removal, reads one kind’s ids in the order of the id through the table’s own index of the kind alone, which it names as the drivers spell it; where the only index led by the kind holds another column, and where the declaration names no kind, it names none', async () => {
+    /** The walk's own window, reached as these suites reach a private member: by a typed cast, never by a public method. */
+    type PropertyIndexInternals = {
+      window(
+        propertyId: string,
+        state: 'building' | 'removing',
+        after: string | undefined
+      ): Promise<string[] | undefined>;
+    };
+    const ledgerWhere = (name: string, kind: 'form' | undefined, indexes: Table<Ledger>['indexes']) =>
+      new (class extends Table<Ledger> {
+        public name = name;
+        public columns: Table<Ledger>['columns'] = withKeeperColumns({
+          form: new StringColumn('form'),
+          title: new StringColumn('title'),
+          facts: new ObjectColumn<Ledger['facts']>('facts', {
+            propertyIndex: kind ? { kind, columns: withKeeperColumns } : { columns: withKeeperColumns },
+          }),
+        });
+        public indexes = indexes;
+      })() as Table<Ledger>;
+    const ofANamedIndex = ledgerWhere('read_indexed_ledger_named', 'form', [
+      { columns: ['form'], name: 'ledger_by_its_form' },
+    ]);
+    const byFormThenTitle = ledgerWhere('read_indexed_ledger_by_title', 'form', [{ columns: ['form', 'title'] }]);
+    const ofNoKind = ledgerWhere('read_indexed_ledger_of_no_kind', undefined, []);
+    const local = [ofANamedIndex, byFormThenTitle, ofNoKind];
+
+    const driver = new ScriptedReads();
+    // Each window reads the property's own row first, then the ids.
+    driver.answers = [
+      [registered('building')],
+      [{ id: 'row-1' }, { id: 'row-2' }],
+      [registered('removing')],
+      [],
+      [registered('building')],
+      [],
+      [registered('building')],
+      [],
+      [{ ...registered('building'), kind: '' }],
+      [],
+    ];
+    declared.push(...local);
+    try {
+      const windows = await asTheSystem(driver, async (db) => {
+        const walkOf = (table: Table<any>) =>
+          new PropertyIndex(table, 'facts', db) as unknown as PropertyIndexInternals;
+        return [
+          await walkOf(ledgerTable).window('property-1', 'building', undefined),
+          await walkOf(ledgerTable).window('property-1', 'removing', 'row-2'),
+          await walkOf(ofANamedIndex).window('property-1', 'building', undefined),
+          await walkOf(byFormThenTitle).window('property-1', 'building', undefined),
+          await walkOf(ofNoKind).window('property-1', 'building', undefined),
+        ];
+      });
+
+      expect(windows).toEqual([['row-1', 'row-2'], [], [], [], []]);
+    } finally {
+      declared.splice(declared.indexOf(ofANamedIndex), local.length);
+    }
+
+    expect(driver.read.filter((sql) => !sql.includes('_facts_properties`'))).toEqual([
+      'SELECT `id` FROM `read_indexed_ledger`@{FORCE_INDEX=read_indexed_ledger_form} WHERE `form` = @param0 ORDER BY `id` ASC LIMIT 200 OFFSET 0;',
+      'SELECT `id` FROM `read_indexed_ledger`@{FORCE_INDEX=read_indexed_ledger_form} WHERE `form` = @param0 AND `id` > @param1 ORDER BY `id` ASC LIMIT 200 OFFSET 0;',
+      'SELECT `id` FROM `read_indexed_ledger_named`@{FORCE_INDEX=ledger_by_its_form} WHERE `form` = @param0 ORDER BY `id` ASC LIMIT 200 OFFSET 0;',
+      'SELECT `id` FROM `read_indexed_ledger_by_title` WHERE `form` = @param0 ORDER BY `id` ASC LIMIT 200 OFFSET 0;',
+      'SELECT `id` FROM `read_indexed_ledger_of_no_kind` ORDER BY `id` ASC LIMIT 200 OFFSET 0;',
+    ]);
   });
 });

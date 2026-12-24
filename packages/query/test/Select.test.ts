@@ -82,7 +82,7 @@ describe('QueryBuilder - Select tests', () => {
     expect(result.namedParams?.types).toEqual({ param0: 'string' });
   });
 
-  // A driver's own words for the index a read names (the Spanner shape).
+  // A stand-in for a driver's own words for the index a read names: a hint written after the table's name.
   const forceIndexExpression = (indexName: string) => `@{FORCE_INDEX=${indexName}}`;
 
   test('Select through a named index: the name follows the table in the driver’s own words, and a read that names none is written as it always was', () => {
