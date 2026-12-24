@@ -1,7 +1,8 @@
 {
-  "branch": "feat/the-index-names-are-forceindex-and-getexistingindexes",
+  "branch": "feat/a-drivers-package-says-it-keeps-property-indexes",
   "packages": [
     "db",
+    "drivers/knex",
     "drivers/spanner",
     "query"
   ],
@@ -43,6 +44,7 @@
     "packages/db/test/TransactionDb.test.ts",
     "packages/db/test/TransactionRetryOptions.test.ts",
     "packages/db/test/UndeclaredColumnCensus.test.ts",
+    "packages/drivers/knex/test/TableManager.test.ts",
     "packages/drivers/spanner/test/PropertyIndex.test.ts",
     "packages/drivers/spanner/test/RetiredIndexDrop.test.ts",
     "packages/query/test/Aggregates.test.ts",
@@ -63,5 +65,5 @@
     "packages/query/test/TimeBucket.test.ts"
   ],
   "removes": [],
-  "notes": "NEEDS FIRST: nothing. This branch holds feat/ordered-ranges-of-a-property-read-in-turn whole, and with it every branch that one holds, so it lands in its place and never beside it. WHAT IT IS: names only. A read that must use a named index says forceIndex (it said throughIndex), a driver gives its text for that index as forceIndexExpression, and the builder's part is of the kind FORCE_INDEX. A driver's reader of the schema answers the indexes that exist in the database now as getExistingIndexes (it was getLiveIndexes), each of the type ExistingIndex, and the table manager's own word for them is existingIndexes again. None of the old names was published. No behavior changes and no case changes but in a name. propertyIndex, property and desc stay. THE SUITES: every suite the walker names for the whole branch, and the first driver's suites of a property index and of indexes, named here by hand since the walker does not walk a driver. Both drivers' suites of the reusable cases and the first driver's suites that send a query were run by hand and are not named. NOT BUILT: nothing is left of the names."
+  "notes": "NEEDS FIRST: nothing. This branch holds feat/the-index-names-are-forceindex-and-getexistingindexes whole, and with it every branch that one holds, so it lands in its place and never beside it. WHAT IT IS: a table that declares a property index loads only on a driver whose own package said, where it builds its table manager, that its transactions keep a row and its index rows in order: they are serializable, and one the database aborts is run again from the start of its body. The first driver's package says it. On a driver whose package did not, such a table is refused at its load, and at a server's whole start before anything is written, by the table and the column, in one sentence that says what to do. The driver's interface gains nothing and no line of the database package names a driver. WHAT THIS IS NOT: the second driver already refused such a table because the index table's read index declares a stored order that its reader of the schema does not read back; that is a refusal of that index, it came after the declaring table was made, and it was never the guard of a property index. THE SUITES: every suite the walker names for the whole branch; and, named here by hand since the walker does not walk a driver, the first driver's suites of a property index and of indexes and the second driver's suite of its table manager, which holds its own case. Each new case was seen red at the branch this one is cut on, and each bite was caught and undone. Both drivers' other suites of the reusable cases and the first driver's suites that send a query were run by hand and are not named. NOT BUILT: the two other ways (the declaration only on a JSON column of the first driver's package; a member of the driver's interface); a second driver that keeps the order."
 }
