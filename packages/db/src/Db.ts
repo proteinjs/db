@@ -35,6 +35,8 @@ import { ArrayMembershipUpdate, applyArrayMembershipOps } from './reference/Arra
 import { PreservedPath, overlayPreservedPaths } from './UpdatePreserving';
 import { DuplicateKeyError } from './DuplicateKeyError';
 import { TransactionOptions } from './transaction/TransactionRetryPolicy';
+import { EncryptionDerivedTableRegistry } from './encryption/EncryptionDerivedTableRegistry';
+import { PropertyIndexMaintenance } from './propertyIndex/PropertyIndexMaintenance';
 
 /** get `Db` if on server, and `DbService` if on browser */
 export const getDb = <R extends Record = Record>() =>
@@ -310,11 +312,19 @@ export class Db<R extends Record = Record> implements DbService<R> {
         serializedRecord as Partial<T>,
         this.statementConfigFactory.getStatementConfig(config)
       );
-    try {
-      await this.dbDriver.runDml(generateInsert, this.transactionForDriver(), driverOptions);
-    } catch (error) {
-      throw this.insertFailure(table, error);
-    }
+    // A table that declares a property index: the row's statement and its index rows are one commit.
+    const indexRows = this.declaresPropertyIndex(table) ? new PropertyIndexMaintenance() : undefined;
+    const indexed = !!indexRows && (await indexRows.concernsInsert(table, [recordCopy]));
+    await this.withRowAndItsIndexRows(indexed, driverOptions, async (statementOptions) => {
+      try {
+        await this.dbDriver.runDml(generateInsert, this.transactionForDriver(), statementOptions);
+      } catch (error) {
+        throw this.insertFailure(table, error);
+      }
+      if (indexed) {
+        await indexRows!.afterInsert(table, [recordCopy], this.newSystemDb());
+      }
+    });
     if (encryptionContext) {
       // The same write that stored the ciphertext maintains its search tokens (rides the
       // ambient transaction when there is one).
@@ -390,6 +400,15 @@ export class Db<R extends Record = Record> implements DbService<R> {
       }
     }
 
+    // A table that declares a property index: the whole batch's index rows, in the batch's transaction.
+    if (this.declaresPropertyIndex(table)) {
+      await new PropertyIndexMaintenance().afterInsert(
+        table,
+        prepared.map((row) => row.recordCopy),
+        this.newSystemDb()
+      );
+    }
+
     for (const { recordCopy, encryptionContext } of prepared) {
       if (encryptionContext) {
         const { EncryptionTokenMaintenance } = await import('./encryption/EncryptionTokenMaintenance');
@@ -459,14 +478,39 @@ export class Db<R extends Record = Record> implements DbService<R> {
       const recordSerializer = new RecordSerializer<T>(table);
       const serializedRecord = await recordSerializer.serialize(recordCopy);
       delete serializedRecord['id'];
-      const generateUpdate = (config: DbDriverDmlStatementConfig) =>
-        new StatementFactory<T>().update(
-          table.name,
-          serializedRecord as Partial<T>,
-          qb,
-          this.statementConfigFactory.getStatementConfig(config)
-        );
-      recordUpdateCount = await this.dbDriver.runDml(generateUpdate, this.transactionForDriver(), driverOptions);
+      // A table that declares a property index, and a payload that names a column its index rows
+      // are made from: the statement and the index rows of the rows it wrote are one commit. Any
+      // other update is sent exactly as before: no transaction is opened and nothing is read.
+      const indexRows = this.declaresPropertyIndex(table) ? new PropertyIndexMaintenance() : undefined;
+      const indexed = !!indexRows && indexRows.concernsUpdate(table, recordCopy);
+      recordUpdateCount = await this.withRowAndItsIndexRows(indexed, driverOptions, async (statementOptions) => {
+        // Which rows the update wrote. One that names its row by id says so by its count. One that
+        // names its rows by conditions reads them under those conditions and writes them by their
+        // ids, the form `updateEncrypted` and every delete have, so the index rows follow exactly
+        // the rows written.
+        const rowIds = indexed && rowId === undefined ? (await this._query(table, qb)).map((row) => row.id) : undefined;
+        if (rowIds && rowIds.length === 0) {
+          return 0;
+        }
+
+        const rows = rowIds
+          ? new QueryBuilderFactory()
+              .getQueryBuilder(table)
+              .condition({ field: 'id', operator: 'IN', value: rowIds as T[keyof T][] })
+          : qb;
+        const generateUpdate = (config: DbDriverDmlStatementConfig) =>
+          new StatementFactory<T>().update(
+            table.name,
+            serializedRecord as Partial<T>,
+            rows,
+            this.statementConfigFactory.getStatementConfig(config)
+          );
+        const count = await this.dbDriver.runDml(generateUpdate, this.transactionForDriver(), statementOptions);
+        if (indexed && count > 0) {
+          await indexRows!.afterUpdate(table, rowIds ?? [rowId as string], recordCopy, this.newSystemDb());
+        }
+        return count;
+      });
     }
     if (!this.runAsSystem && recordUpdateCount === 0 && rowId !== undefined) {
       await this.runZeroRowFilteredWriteHooks(table, rowId, 'write', recordCopy);
@@ -608,7 +652,22 @@ export class Db<R extends Record = Record> implements DbService<R> {
       new StatementFactory<T>().delete(table.name, deleteQb, this.statementConfigFactory.getStatementConfig(config));
     await this.runColumnBeforeDeletes(table, recordsToDelete);
     await this.tableWatcherRunner.runBeforeDeleteTableWatchers(table, recordsToDelete, qb, deleteQb, this.newHookDb());
-    const recordDeleteCount = await this.dbDriver.runDml(generateDelete, this.transactionForDriver());
+    // A table that declares a property index: the rows' statement and the removal of their index
+    // rows are one commit. The index rows that go are those of the rows as the before-delete
+    // watchers left them, not of the ids read first: a row a watcher kept from the delete stands,
+    // and keeps its index rows.
+    const indexRows = this.declaresPropertyIndex(table) ? new PropertyIndexMaintenance() : undefined;
+    const recordDeleteCount = await this.withRowAndItsIndexRows(!!indexRows, undefined, async () => {
+      const count = await this.dbDriver.runDml(generateDelete, this.transactionForDriver());
+      if (indexRows) {
+        await indexRows.afterDelete(
+          table,
+          recordsToDelete.map((record) => record.id),
+          this.newSystemDb()
+        );
+      }
+      return count;
+    });
     // The rows' own statement has run: what a watcher is told of as durably deleted
     // (`TableWatcher.afterDeleteDurable`). Asked here, ahead of the cascades, because a throw from
     // any step below leaves these rows deleted and the after-delete watchers unreached; and through
@@ -635,6 +694,29 @@ export class Db<R extends Record = Record> implements DbService<R> {
       this.newHookDb()
     );
     return recordDeleteCount;
+  }
+
+  /**
+   * Delete, in ONE statement and by `qb` as it stands, rows of a table the library made from a
+   * declaration (`EncryptionDerivedTableRegistry`; a property index's two tables). Nothing is read
+   * first and no step of {@link delete} runs: such a table has no door for a caller, no cascade and
+   * no hook, and its rows are removed by the library's own system code alone, in the transaction of
+   * the write they follow. A table watcher is not told of these removals.
+   *
+   * A system Db's call, and for a derived table only: refused by name for any other caller or
+   * table. It is no member of `DbService` and none of a `Transaction`'s operations.
+   */
+  async deleteDerivedRows<T extends Record>(table: Table<T>, qb: QueryBuilder<T>): Promise<number> {
+    if (!this.runAsSystem) {
+      throw new Error(`(${table.name}) deleteDerivedRows is for the library's own system code, never a caller's Db`);
+    }
+    if (!EncryptionDerivedTableRegistry.get(table.name)) {
+      throw new Error(`(${table.name}) deleteDerivedRows is for a table the library made from a declaration`);
+    }
+
+    const generateDelete = (config: DbDriverDmlStatementConfig) =>
+      new StatementFactory<T>().delete(table.name, qb, this.statementConfigFactory.getStatementConfig(config));
+    return await this.dbDriver.runDml(generateDelete, this.transactionForDriver());
   }
 
   /**
@@ -1371,6 +1453,48 @@ export class Db<R extends Record = Record> implements DbService<R> {
    */
   private newSelfWrapDb(): Db<R> {
     return new Db<R>(this.dbDriver, this.getTable, this.transactionContextFactory, this.runAsSystem);
+  }
+
+  /**
+   * Runs a row's own statement and the upkeep of its index rows (`ColumnOptions.propertyIndex`,
+   * `PropertyIndexMaintenance`) as ONE commit: `body` holds both, and nothing else.
+   *
+   * Inside a transaction the body rides it. Outside one, and for a write its index rows are
+   * `indexed` by, a transaction is opened around the body alone, through a fresh instance as the
+   * verbs that wrap themselves do ({@link newSelfWrapDb}); the write's own retry policy
+   * ({@link ownTransactionOptions}), which governs it only outside a transaction, is handed to that
+   * transaction, and `body` is told its statement no longer carries one. The body holds only
+   * database work, so a body the database runs again repeats nothing outside the database.
+   *
+   * A write that is not `indexed` runs its body as it is: the statement is sent exactly as before
+   * and no transaction is opened. Every hook before the write has run when this is entered, and
+   * every hook after it runs after it returned, which outside a caller's transaction is after its
+   * commit, where those hooks ran before.
+   */
+  private async withRowAndItsIndexRows<V>(
+    indexed: boolean,
+    options: TransactionOptions | undefined,
+    body: (statementOptions: TransactionOptions | undefined) => Promise<V>
+  ): Promise<V> {
+    if (!indexed || this.transactionContextFactory.getTransactionContext().currentTransaction) {
+      return await body(options);
+    }
+
+    return await this.newSelfWrapDb().runTransaction(async () => await body(undefined), options);
+  }
+
+  /**
+   * Whether a column of `table` declares a property index: read from its column options in
+   * memory. It is the one thing asked of a table that declares none, on its way to a write.
+   */
+  private declaresPropertyIndex(table: Table<any>): boolean {
+    for (const columnPropertyName in table.columns) {
+      if (((table.columns as any)[columnPropertyName] as Column<any, any>)?.options?.propertyIndex) {
+        return true;
+      }
+    }
+
+    return false;
   }
 
   /**
