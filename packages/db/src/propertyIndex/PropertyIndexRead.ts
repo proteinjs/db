@@ -285,7 +285,9 @@ export class PropertyIndexRead {
     for (const test of byTheRow) {
       indexQb.condition({ field: 'rowId', operator: 'IN', value: this.testedByTheRow(plan, indexQb, test) });
     }
-    const pastThePlace = () => ({ operator: 'OR', children: this.past(plan.order, place) });
+    // What a statement gains to go on past an index row, for the walk to add: a later window's place, and the last row it read.
+    const valueColumn = PropertyIndexRead.VALUE_COLUMNS[typed(plan.property).type];
+    const onward = (indexRow: any): any[] => this.onward(plan.order, valueColumn, indexRow);
 
     if (plan.turns && turns) {
       // Given values, taken in turn: one statement for each turn the window reaches, each the
@@ -307,18 +309,13 @@ export class PropertyIndexRead {
             value: this.testedByTheRow(plan, indexQb, byTheRowOfTheTurn),
           });
         }
-        if (turn === turns.first && place) {
-          this.add(ofTheTurn, pastThePlace());
-        }
+        const from = { onward, place: turn === turns.first ? place : undefined };
         const needed = plan.window - inTurns.length;
-        inTurns.push(...(await this.walked<T>(table, plan, [ofTheTurn], needed, options, send)));
+        inTurns.push(...(await this.walked<T>(table, plan, [ofTheTurn], needed, from, options, send)));
       }
       return inTurns;
     }
 
-    if (place) {
-      this.add(indexQb, pastThePlace());
-    }
     // What is walked: the one statement, or one statement for each range, each the statement as it
     // stands here (the rule's values and the tests among its parts) with that range's own equals.
     const statements: QueryBuilder<any>[] =
@@ -329,7 +326,7 @@ export class PropertyIndexRead {
             range.forEach((part) => this.add(ofTheRange, part));
             return ofTheRange;
           });
-    return await this.walked<T>(table, plan, statements, plan.window, options, send);
+    return await this.walked<T>(table, plan, statements, plan.window, { onward, place }, options, send);
   }
 
   /**
@@ -338,18 +335,35 @@ export class PropertyIndexRead {
    * the index rows' order, and the next window of index rows, twice as long, from the place of
    * the last one taken where the caller's read answered fewer rows than ids were read. Several
    * statements are the ranges of one read, merged.
+   *
+   * `from.place` is the index row a later window goes on past, and `from.onward` what a statement
+   * gains to go on past an index row ({@link onward}). Here alone is that written onto a
+   * statement: once for the place, before the first window is read, and again for the last row
+   * taken before each window after it, in the place of what stood. A statement so never holds
+   * more than one of them.
    */
   private async walked<T>(
     table: Table<any>,
     plan: Plan,
     statements: QueryBuilder<any>[],
     needed: number,
+    from: { onward: (indexRow: any) => any[]; place?: any },
     options: any,
     send: PropertyIndexReadStatements
   ): Promise<T[]> {
     const answered: T[] = [];
     let limit = needed;
-    const placeIds: (string | undefined)[] = statements.map(() => undefined);
+    const placeIds: string[][] = statements.map(() => []);
+    const goOnPast = (indexRow: any): void =>
+      statements.forEach((statement, index) => {
+        placeIds[index].forEach((partId) => this.removePart(statement, partId));
+        placeIds[index] = this.addedParts(statement, () =>
+          from.onward(indexRow).forEach((part) => this.add(statement, part))
+        );
+      });
+    if (from.place) {
+      goOnPast(from.place);
+    }
     for (;;) {
       const read: PropertyIndexRow[][] = [];
       for (const statement of statements) {
@@ -384,14 +398,7 @@ export class PropertyIndexRead {
 
       // The caller's read answered fewer rows than ids were read: the next window of index rows,
       // from the place of the last one taken, in every statement walked.
-      const last = indexRows[indexRows.length - 1];
-      statements.forEach((statement, index) => {
-        const placeId = placeIds[index];
-        if (placeId !== undefined) {
-          this.removePart(statement, placeId);
-        }
-        placeIds[index] = this.addedPart(statement, () => statement.or(this.past(plan.order, last) as any));
-      });
+      goOnPast(indexRows[indexRows.length - 1]);
       limit = limit * 2;
     }
   }
@@ -438,6 +445,10 @@ export class PropertyIndexRead {
       if (['SELECT', 'AGGREGATE', 'GROUP_BY', 'TIME_BUCKET', 'FORCE_INDEX'].includes(part.type)) {
         refuse(`a select, an aggregate, a group-by, a time bucket or a named index is not served; ${served}`);
       }
+    }
+    // Asked of a row itself, at any depth: nothing here would carry it to the index rows, so it is not left out in silence.
+    if (this.holdsAQuestionInTwoSteps(qb)) {
+      refuse(`a question in two steps (a CASE) is not served; ${served}`);
     }
 
     // The window.
@@ -942,7 +953,9 @@ export class PropertyIndexRead {
    *   column (the phase that applies one has run by then, so what the read writes on those columns
    *   is never transformed). The read must then name values on that column itself, so the rule's
    *   query is never asked about rows the read did not name;
-   * - nothing on it: the caller's own values on that column lead as they came.
+   * - nothing on it: the caller's own values on that column lead as they came;
+   * - a question in two steps, anywhere: refused by name. The copies made of this builder for a
+   *   read's ranges and turns ({@link copyOf}) carry conditions and groups alone.
    * A value given once is written as an equals, so the read index is sought by it as one range.
    * Where neither the rule nor the caller gives a value, the read is refused by name.
    */
@@ -954,6 +967,11 @@ export class PropertyIndexRead {
     const before = partIds();
     await this.runtime.addColumnQueries(plan.shape.indexTable, indexQb);
     const added = partIds().filter((id) => !before.includes(id));
+
+    // The caller's own was refused before ({@link planned}), so one that stands here is the rule's.
+    if (this.holdsAQuestionInTwoSteps(indexQb)) {
+      refuse(`the rule of its index table adds a question in two steps (a CASE), which is not served`);
+    }
 
     const lead = plan.shape.scoping.length > 0 ? plan.shape.scoping[0] : undefined;
     const withAQuery = added.filter((id) => this.holdsAQuery(indexQb, id));
@@ -1175,9 +1193,11 @@ export class PropertyIndexRead {
     return { tests, first };
   }
 
-  /** Adds a condition, or a group of them, under a builder's root; the library's own conditions are exact. */
+  /** Adds a condition, a group of them or a question in two steps under a builder's root; the library's own conditions are exact. */
   private add(qb: QueryBuilder<any>, part: any): void {
-    if (part.children) {
+    if (part.when) {
+      qb.caseWhen(part);
+    } else if (part.children) {
       qb.logicalGroup(part.operator, part.children);
     } else {
       qb.condition(part);
@@ -1188,6 +1208,9 @@ export class PropertyIndexRead {
    * A builder of the index table that holds what another holds under its root, part for part,
    * but for its window: one statement for each range of a read that merges ranges. The values of
    * its conditions are the other's own, a query inside it among them: nothing writes to them.
+   * A question in two steps is no part it is ever handed: a caller's and a rule's are refused by
+   * name ({@link planned}, {@link ruled}), and the read's own is written after the copies are made
+   * ({@link walked}).
    */
   private copyOf(indexQb: QueryBuilder<any>): QueryBuilder<any> {
     const copy = new QueryBuilder<any>(indexQb.tableName);
@@ -1338,15 +1361,113 @@ export class PropertyIndexRead {
   }
 
   /**
+   * What a statement of the index table gains to go on past an index row, in an order: the parts
+   * that a later window, a turn that starts at a place and the next window of index rows inside
+   * one read each add under its root. {@link past} alone would be one alternative for each part of
+   * the order, and each alternative a range of its own for the database to seek, for every leading
+   * value the statement names. Here it is two things:
+   *
+   * - ONE CONDITION THE DATABASE CAN START ITS READ BY: the lines from that row's value on. Where
+   *   the order begins with the flag of no value, the lines with no value stand past every line
+   *   with one, so they are named beside it.
+   * - A QUESTION IN TWO STEPS, asked of each line read: a line that holds the row's own value is
+   *   asked the rest of the place (the included columns' copies, the row's id). Any other line
+   *   that the condition let through stands past the row by its value alone.
+   *
+   * `valueColumn` is the column of the walked property's own type. The two other value columns
+   * are held to their fillers by the statement itself ({@link onAnIndexRow}), so they decide
+   * nothing. A line with no value holds a filler in `valueColumn` too, which a line with a value
+   * may also hold: such a line is never judged by that column alone.
+   */
+  private onward(order: OrderPart[], valueColumn: string, indexRow: any): any[] {
+    if (order[0].field !== 'empty') {
+      return this.fromItsFirstPartOn(order, indexRow);
+    }
+
+    // A walk by a property's value: the flag, the three value columns, the included copies, the row's id.
+    const rest = order.filter(
+      (part) => !['empty', ...Object.values(PropertyIndexRead.VALUE_COLUMNS)].includes(part.field)
+    );
+    const noValue = { field: 'empty', operator: '=', value: true };
+    if (indexRow.empty === true) {
+      // Past a line with no value stand only lines with none, by the rest of the order.
+      return [noValue, ...this.fromItsFirstPartOn(rest, indexRow)];
+    }
+
+    const value = this.stored(indexRow[valueColumn]);
+    const largestFirst = order.filter((part) => part.field === valueColumn)[0].desc;
+    return [
+      {
+        operator: 'OR',
+        children: [
+          noValue,
+          {
+            operator: 'AND',
+            children: [
+              { field: 'empty', operator: '=', value: false },
+              { field: valueColumn, operator: largestFirst ? '<=' : '>=', value },
+            ],
+          },
+        ],
+      },
+      {
+        when: { field: valueColumn, operator: '=', value },
+        then: { operator: 'OR', children: [noValue, ...this.past(rest, indexRow)] },
+        otherwise: true,
+      },
+    ];
+  }
+
+  /**
+   * {@link onward} for an order whose first part decides: the lines from the row's value of that
+   * part on, and, of a line that holds the same value there, the rest of the order. The row's id
+   * ends every order: a line is past it or is not, and nothing is left to ask.
+   */
+  private fromItsFirstPartOn(parts: OrderPart[], indexRow: any): any[] {
+    const [first, ...others] = parts;
+    if (others.length === 0) {
+      return this.past([first], indexRow);
+    }
+
+    const value = this.stored(indexRow[first.field]);
+    const holdsNothing = { field: first.field, operator: 'IS NULL' };
+    const from: any[] = [];
+    if (value === null) {
+      // What holds nothing stands last in a part read largest first, and first in one read smallest first.
+      if (first.desc) {
+        from.push(holdsNothing);
+      }
+    } else if (first.desc) {
+      const atOrPast = { field: first.field, operator: '<=', value };
+      from.push(first.nullable ? { operator: 'OR', children: [atOrPast, holdsNothing] } : atOrPast);
+    } else {
+      from.push({ field: first.field, operator: '>=', value });
+    }
+
+    return [
+      ...from,
+      {
+        when: value === null ? holdsNothing : { field: first.field, operator: '=', value },
+        then: { operator: 'OR', children: this.past(others, indexRow) },
+        otherwise: true,
+      },
+    ];
+  }
+
+  /** A value as a condition compares it: a time as a date, and what is not held as null. */
+  private stored(value: unknown): unknown {
+    return value !== null && typeof value === 'object' && typeof (value as { toDate?: unknown }).toDate === 'function'
+      ? (value as { toDate: () => Date }).toDate()
+      : value ?? null;
+  }
+
+  /**
    * The conditions that say "past this index row" in an order: one disjunct for each part of the
    * order, equal on every earlier part and strictly past on this one. A copy that holds nothing
    * stands first in a part read smallest first and last in one read largest first.
    */
   private past(order: OrderPart[], indexRow: any): any[] {
-    const stored = (value: unknown): unknown =>
-      value !== null && typeof value === 'object' && typeof (value as { toDate?: unknown }).toDate === 'function'
-        ? (value as { toDate: () => Date }).toDate()
-        : value ?? null;
+    const stored = (value: unknown): unknown => this.stored(value);
     const disjuncts: any[] = [];
     order.forEach((part, index) => {
       const value = stored(indexRow[part.field]);
@@ -1385,11 +1506,16 @@ export class PropertyIndexRead {
     return (qb.graph.successors(partId) || []).some((childId: string) => this.holdsAQuery(qb, childId));
   }
 
-  /** The id of the one part `add` puts under a builder's root. */
-  private addedPart(qb: QueryBuilder<any>, add: () => void): string {
+  /** Whether a builder holds a question in two steps, at any depth. */
+  private holdsAQuestionInTwoSteps(qb: QueryBuilder<any>): boolean {
+    return qb.graph.nodes().some((id: string) => (qb.graph.node(id) as any)?.type === 'CASE_WHEN');
+  }
+
+  /** The ids of the parts `add` puts under a builder's root. */
+  private addedParts(qb: QueryBuilder<any>, add: () => void): string[] {
     const before: string[] = qb.graph.successors(qb.rootId) || [];
     add();
-    return (qb.graph.successors(qb.rootId) || []).filter((id: string) => !before.includes(id))[0];
+    return (qb.graph.successors(qb.rootId) || []).filter((id: string) => !before.includes(id));
   }
 
   /** Takes a part and everything under it out of a builder. */

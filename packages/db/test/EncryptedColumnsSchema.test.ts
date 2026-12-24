@@ -276,7 +276,7 @@ describe('a declared property index at the schema pass', () => {
     expect(shape.scoping).toEqual([{ derived: 'owner', base: 'owner' }]);
   });
 
-  test('the index table declares its read indexes, led by the column an index row copies: both stored directions where that column is a plain value, and one, largest first, where it is a reference', () => {
+  test('the index table declares its read indexes, led by the column an index row copies: both stored directions where that column is a plain value, and one, largest first, where it is a reference; and its index by the row, the row’s id and then the property', () => {
     /** The read indexes of a shape, by name: loosely typed, so that the case reads what is declared and nothing else. */
     const readIndexesOf = (declaringTable: Table<any>) => {
       const shape: any = withDeclaredTables([declaringTable], () =>
@@ -319,6 +319,13 @@ describe('a declared property index at the schema pass', () => {
       `${filed.name}_body_index_row`,
       `${filed.name}_body_index_down`,
     ]);
+
+    // The index by the row finds the one index row of a property of a row, and holds no value: a save that
+    // changes a value writes nothing in it.
+    for (const { shape } of [ofAPlainLead, ofAReference]) {
+      const byTheRow = (shape.indexTable.indexes as any[]).filter((index) => index.name === shape.rowIndex)[0];
+      expect(byTheRow.columns).toEqual(['rowId', 'property']);
+    }
   });
 
   test.each<[string, () => Table<any>, RegExp]>([

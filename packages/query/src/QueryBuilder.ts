@@ -50,6 +50,22 @@ export interface LogicalGroup<T> {
   children: Array<Condition<T> | PropertyCondition<T> | LogicalGroup<T>>;
 }
 
+/**
+ * A question asked of a row in two steps: where `when` holds, the row is kept only if `then` holds
+ * too; where `when` does not hold, the row is kept or left out as `otherwise` says.
+ *
+ * It is written as a CASE expression. A database asks it of each row the rest of the statement has
+ * led it to; it does not choose where its read starts by it. So it is the form for a question that
+ * most rows settle at its first step, and a condition that should decide where a read starts is
+ * written as a condition or a group.
+ */
+export interface CaseWhen<T> {
+  when: Condition<T> | LogicalGroup<T>;
+  then: Condition<T> | LogicalGroup<T>;
+  /** What a row is where `when` does not hold: kept (true) or left out (false). */
+  otherwise: boolean;
+}
+
 export interface Condition<T> {
   field: keyof T;
   operator: Operator;
@@ -257,15 +273,16 @@ export class QueryBuilder<T = any> {
   }
 
   /**
-   * Whether this builder says which rows and nothing else: every part under its root is a condition or a
-   * group. An update or a delete is run from such a query. A select, an aggregate, a group-by, a time
-   * bucket, a sort and a page say what a read answers; they are no part of which rows a write reaches.
+   * Whether this builder says which rows and nothing else: every part under its root is a condition, a
+   * group or a question in two steps. An update or a delete is run from such a query. A select, an
+   * aggregate, a group-by, a time bucket, a sort and a page say what a read answers; they are no part
+   * of which rows a write reaches.
    */
   saysOnlyWhichRows(): boolean {
     const parts: string[] = this.graph.successors(this.rootId) || [];
     return parts.every((id) => {
       const type = (this.graph.node(id) as { type?: unknown } | undefined)?.type;
-      return type === 'CONDITION' || type === 'LOGICAL';
+      return type === 'CONDITION' || type === 'LOGICAL' || type === 'CASE_WHEN';
     });
   }
 
@@ -417,6 +434,31 @@ export class QueryBuilder<T = any> {
     }
 
     this.currentContextIds.push(groupId);
+    return this;
+  }
+
+  /**
+   * Adds a question in two steps ({@link CaseWhen}): `CASE WHEN when THEN then ELSE TRUE END`, or
+   * `ELSE FALSE`. It stands among a builder's conditions as one of them, and a group handed this
+   * builder takes it up as it takes up a condition.
+   *
+   * @param test the two steps, each a condition or a group, and what a row is where the first does not hold
+   * @param parentId the id of the group it joins; under the root when left out
+   */
+  caseWhen(test: CaseWhen<T>, parentId?: string): this {
+    const testId = this.generateId();
+    const open = this.currentContextIds.slice();
+    this.graph.setNode(testId, { type: 'CASE_WHEN', otherwise: test.otherwise === true });
+    this.graph.setEdge(parentId ?? this.rootId, testId);
+    for (const step of [test.when, test.then]) {
+      if (this.isLogicalGroup(step as Condition<any> | LogicalGroup<any>)) {
+        this.logicalGroup((step as LogicalGroup<T>).operator, (step as LogicalGroup<T>).children, testId);
+      } else {
+        this.condition(step as Condition<T>, testId);
+      }
+    }
+    // Its steps are its own: none of them is a place a later group may take up, only the test itself is.
+    this.currentContextIds = parentId ? open : [...open, testId];
     return this;
   }
 
@@ -824,6 +866,15 @@ export class QueryBuilder<T = any> {
           const logicalOperator = QueryBuilder.word(node.operator, LOGICAL_OPERATORS, 'a logical operator');
           const combinedConditions = childConditions.join(` ${logicalOperator} `);
           return combinedConditions ? `(${combinedConditions})` : '';
+        }
+        case 'CASE_WHEN': {
+          const [when, then] = ((this.graph.successors(nodeId) || []) as string[]).map(processNode);
+          if (!when || !then) {
+            throw new Error(
+              `Query on ${this.tableName} holds a question in two steps of which one asks nothing — no statement was written`
+            );
+          }
+          return `CASE WHEN ${when} THEN ${then} ELSE ${node.otherwise === true ? 'TRUE' : 'FALSE'} END`;
         }
         default:
           return '';

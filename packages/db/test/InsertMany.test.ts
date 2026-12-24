@@ -750,8 +750,8 @@ describe('a read by a property, by what is sent', () => {
     public indexes: Table<Ledger>['indexes'] = [{ columns: ['form'] }];
   })() as Table<Ledger>;
 
-  /** What the second stand-in kind's rule adds to a caller's read: its query of who may read which cabinet, a group that holds that query, or nothing. */
-  type CabinetRule = 'a query' | 'a group that holds a query' | 'nothing';
+  /** What the second stand-in kind's rule adds to a caller's read: its query of who may read which cabinet, a group that holds that query, a question in two steps, or nothing. */
+  type CabinetRule = 'a query' | 'a group that holds a query' | 'a question in two steps' | 'nothing';
   let cabinetRule: CabinetRule = 'a query';
 
   interface CabinetReader extends Record {
@@ -790,6 +790,14 @@ describe('a read by a property, by what is sent', () => {
               }
               if (cabinetRule === 'a query') {
                 qb.condition({ field: 'cabinet', operator: 'IN', value: cabinetsAdaReads() });
+                return;
+              }
+              if (cabinetRule === 'a question in two steps') {
+                qb.caseWhen({
+                  when: { field: 'cabinet', operator: 'IN', value: ['c-1', 'c-2'] },
+                  then: { field: 'cabinet', operator: '=', value: 'c-1' },
+                  otherwise: false,
+                });
                 return;
               }
               qb.or([
@@ -1142,6 +1150,20 @@ describe('a read by a property, by what is sent', () => {
       /the rows with no value come last by themselves/,
       0,
     ],
+    [
+      'a question in two steps',
+      () =>
+        lettersByPages()
+          .caseWhen({
+            when: { field: 'keeper', operator: '=', value: 'ada' },
+            then: { field: 'id', operator: '>', value: 'row-3' },
+            otherwise: true,
+          })
+          .paginate({ start: 0, end: 2 }),
+      [],
+      /a question in two steps \(a CASE\) is not served/,
+      0,
+    ],
   ])(
     'refused by name before any statement of the index table: %s',
     async (_name, builder, answers, reason, statementsSent) => {
@@ -1328,6 +1350,14 @@ describe('a read by a property, by what is sent', () => {
       /adds a query in a form that is not served/,
     ],
     [
+      'a rule that adds a question in two steps',
+      'a question in two steps',
+      false,
+      false,
+      ['c-1'],
+      /the rule of its index table adds a question in two steps \(a CASE\), which is not served/,
+    ],
+    [
       'a rule’s query whose selected column carries a query transform',
       'a query',
       true,
@@ -1417,7 +1447,20 @@ describe('a read by a property, by what is sent', () => {
     expect(inATransaction.opened).toBe(0);
   });
 
-  test('a later window of the pager by a property: the index table’s statement goes on past the place the window before ended at, a smaller value or the same value and a later row; and a group of OR on columns the index rows hold stands on the statement itself, on their copies', async () => {
+  /** A statement with the name of each bound value written as a bare `@`: what stands between the values then reads as one text. */
+  const worded = (sql: string): string => sql.replace(/@\w+/g, '@');
+  /**
+   * What the index table's statement ends its conditions with to go on past a line that holds a value: one condition
+   * its read starts by, the lines from that value on with the lines of no value beside them, and one question, the
+   * rest of the place, asked only of a line that holds that same value. A line of no value passes it by its flag.
+   */
+  const pastAValue = (column: string, largestFirst: boolean, rest = '`row_id` > @'): string =>
+    ` AND (\`empty\` = @ OR (\`empty\` = @ AND \`${column}\` ${largestFirst ? '<=' : '>='} @))` +
+    ` AND CASE WHEN \`${column}\` = @ THEN (\`empty\` = @ OR ${rest}) ELSE TRUE END ORDER BY `;
+  const lettersOfTheLedger = () =>
+    new QueryBuilder<any>(ledgerTable.name).condition({ field: 'form', operator: '=', value: 'letter' });
+
+  test('a later window of the pager by a property: the index table’s statement goes on past the place the window before ended at, by one condition its read starts by and one question asked of a line of the place’s own value; a window whose index rows are read a second time goes on from the last one read, in the place of its own place; and a group of OR on columns the index rows hold stands on the statement itself, on their copies', async () => {
     const ledgerRow = (id: string, pages: number) => ({
       id,
       form: 'letter',
@@ -1430,14 +1473,17 @@ describe('a read by a property, by what is sent', () => {
       [indexRowOf('row-9', 9), indexRowOf('row-7', 7)],
       [ledgerRow('row-9', 9), ledgerRow('row-7', 7)],
       [registered('standing')],
-      [indexRowOf('row-5', 5)],
+      [indexRowOf('row-5', 5), indexRowOf('row-4', 4)],
+      // The caller's own read answers one of the two rows, so the later window reads index rows a second time.
       [ledgerRow('row-5', 5)],
+      [indexRowOf('row-3', 3)],
+      [ledgerRow('row-3', 3)],
     ];
 
     const [first, second] = await asACaller(driver, async (db) => {
       const pager = new CursorWindowPager<any>(
         ledgerTable,
-        () => new QueryBuilder<any>(ledgerTable.name).condition({ field: 'form', operator: '=', value: 'letter' }),
+        lettersOfTheLedger,
         [{ field: 'facts', property: 'pages', desc: true }],
         { db }
       );
@@ -1447,13 +1493,16 @@ describe('a read by a property, by what is sent', () => {
 
     expect(first.rows.map((row) => row.id)).toEqual(['row-9', 'row-7']);
     expect(first.nextAnchor).toEqual({ values: [7, 'row-7'] });
-    expect(second.rows.map((row) => row.id)).toEqual(['row-5']);
-    expect(second.nextAnchor).toBeNull();
-    const [, firstIndexRows, , , laterIndexRows] = driver.read;
-    expect(firstIndexRows).not.toMatch(/`row_id` > @/);
-    expect(laterIndexRows).toMatch(/`number_value` < @\w+/);
-    expect(laterIndexRows).toMatch(/`number_value` = @\w+ AND .*`row_id` > @\w+/);
-    expect(driver.bound[4]).toEqual(expect.arrayContaining([7, 'row-7']));
+    expect(second.rows.map((row) => row.id)).toEqual(['row-5', 'row-3']);
+    const [, firstIndexRows, , , laterIndexRows, , readAgain] = driver.read;
+    expect(firstIndexRows).not.toMatch(/`row_id` > @|CASE WHEN/);
+    expect(worded(laterIndexRows)).toContain(pastAValue('number_value', true));
+    expect(driver.bound[4].slice(-6)).toEqual([true, false, 7, 7, true, 'row-7']);
+    // Read a second time: past the last index row read, and the window's own place is no longer on the statement.
+    expect(worded(readAgain)).toContain(pastAValue('number_value', true));
+    expect(readAgain.match(/CASE WHEN/g)).toHaveLength(1);
+    expect(driver.bound[6].slice(-6)).toEqual([true, false, 4, 4, true, 'row-4']);
+    expect(driver.bound[6]).not.toContain(7);
 
     const grouped = new ScriptedReads();
     grouped.answers = [[registered('standing')]];
@@ -1476,6 +1525,98 @@ describe('a read by a property, by what is sent', () => {
     );
     expect(grouped.read[1]).toMatch(/\(`row_id` > @\w+ OR \(`row_id` = @\w+ AND `keeper` = @\w+\)\)/);
     expect(grouped.read[1]).not.toMatch(/\(SELECT/);
+  });
+
+  test.each<[string, string, boolean, unknown, unknown, string]>([
+    ['a number, the largest first', 'number', true, 7, 7, 'number_value'],
+    // The number 0 is also what a line of no value holds in that column: the question keeps such a line by its flag.
+    ['a number, the smallest first, from a place whose value is 0', 'number', false, 0, 0, 'number_value'],
+    ['a text, the last first', 'text', true, 'Gamma', 'gamma', 'text_value'],
+    ['a text, the first first', 'text', false, 'Gamma', 'gamma', 'text_value'],
+    ['a day, the latest first', 'time', true, '2026-12-24', new Date('2026-12-24T00:00:00.000Z'), 'time_value'],
+    [
+      'an instant, the earliest first',
+      'time',
+      false,
+      '2026-12-24T08:30:00Z',
+      new Date('2026-12-24T08:30:00.000Z'),
+      'time_value',
+    ],
+  ])('a later window, by what is sent: %s', async (_name, type, largestFirst, held, stored, column) => {
+    const driver = new ScriptedReads();
+    driver.answers = [[{ ...registered('standing'), property_type: type }]];
+
+    await asACaller(driver, (db) =>
+      new CursorWindowPager<any>(
+        ledgerTable,
+        lettersOfTheLedger,
+        [{ field: 'facts', property: 'pages', desc: largestFirst }],
+        { db }
+      ).loadWindow({ values: [held, 'row-7'] }, 2)
+    );
+
+    expect(driver.tablesRead()).toEqual(['read_indexed_ledger_facts_properties', 'read_indexed_ledger_facts_index']);
+    expect(worded(driver.read[1])).toContain(pastAValue(column, largestFirst));
+    expect(driver.bound[1].slice(-6)).toEqual([true, false, stored, stored, true, 'row-7']);
+  });
+
+  test('a later window from a line of no value goes on among the lines of none alone; where the index rows hold a copy of an included column, the rest of a place is that copy and then the row’s id; and behind given values of another property, the turn a window starts in carries the place and the turns after it carry none', async () => {
+    const byPages = [{ field: 'facts', property: 'pages', desc: true }];
+    const fromNoValue = new ScriptedReads();
+    fromNoValue.answers = [[registered('standing')]];
+    await asACaller(fromNoValue, (db) =>
+      new CursorWindowPager<any>(ledgerTable, lettersOfTheLedger, byPages, { db }).loadWindow(
+        { values: [null, 'row-7'] },
+        2
+      )
+    );
+    expect(worded(fromNoValue.read[1])).toContain(' AND `empty` = @ AND `row_id` > @ ORDER BY ');
+    expect(fromNoValue.bound[1].slice(-2)).toEqual([true, 'row-7']);
+    expect(fromNoValue.read[1]).not.toMatch(/CASE WHEN| OR /);
+
+    // The folders' index rows hold a copy of the shelf, read smallest first: it stands before the row's id.
+    const foldersOfACabinet = () =>
+      new QueryBuilder<any>(folderTable.name)
+        .condition({ field: 'form', operator: '=', value: 'letter' })
+        .condition({ field: 'cabinet', operator: 'IN', value: ['c-1'] });
+    const laterFolders = async (place: unknown[]): Promise<ScriptedReads> => {
+      const driver = new ScriptedReads();
+      driver.answers = [[registered('standing')], [{ cabinet_id: 'c-1' }]];
+      await asACaller(driver, (db) =>
+        new CursorWindowPager<any>(folderTable, foldersOfACabinet, byPages, { db }).loadWindow({ values: place }, 2)
+      );
+      return driver;
+    };
+    const withACopy = await laterFolders([7, 'shelf 2', 'row-7']);
+    expect(worded(withACopy.read[2])).toContain(
+      pastAValue('number_value', true, '`row_shelved` > @ OR (`row_shelved` = @ AND `row_id` > @)')
+    );
+    expect(withACopy.bound[2].slice(-8)).toEqual([true, false, 7, 7, true, 'shelf 2', 'shelf 2', 'row-7']);
+    const noValueWithACopy = await laterFolders([null, 'shelf 2', 'row-7']);
+    expect(worded(noValueWithACopy.read[2])).toContain(
+      ' AND `empty` = @ AND `row_shelved` >= @ AND CASE WHEN `row_shelved` = @ THEN (`row_id` > @) ELSE TRUE END ORDER BY '
+    );
+    expect(noValueWithACopy.bound[2].slice(-4)).toEqual([true, 'shelf 2', 'shelf 2', 'row-7']);
+
+    // Given values of a status, then the pages: the window starts in the turn of its tail row's status.
+    const statusToo = { ...registered('standing'), id: 'property-2', property: 'status', property_type: 'text' };
+    const inTurns = new ScriptedReads();
+    inTurns.answers = [[registered('standing'), statusToo]];
+    await asACaller(inTurns, (db) =>
+      new CursorWindowPager<any>(
+        ledgerTable,
+        lettersOfTheLedger,
+        [{ field: 'facts', property: 'status', byValues: ['To Do', 'done'] }, ...byPages],
+        { db }
+      ).loadWindow({ values: ['done', 7, 'row-7'] }, 2)
+    );
+    // the properties, then the turn of that status, the turn of any other status and the turn of none
+    expect(inTurns.read).toHaveLength(4);
+    expect(worded(inTurns.read[1])).toContain(pastAValue('number_value', true));
+    expect(inTurns.bound[1]).toContain('done');
+    for (const turnAfter of [2, 3]) {
+      expect(inTurns.read[turnAfter]).not.toMatch(/CASE WHEN/);
+    }
   });
 
   test('a group of OR as a read’s only narrowing by a property, in the order of an included column: the rule’s query once, then one statement of the index table for each branch, each an equals in that order with the cabinets answered; the rows of the branches come back merged in that order, each once; several values of one property, the same; a branch that is a range is refused by name', async () => {
