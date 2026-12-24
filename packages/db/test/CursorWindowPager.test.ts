@@ -282,6 +282,23 @@ describe('a sort by a property of a column’s JSON value', () => {
     expect(paginationNode(later)).toMatchObject({ start: 0, end: 2 });
   });
 
+  it('behind given values of another property, the anchor leads with that property’s value in the tail row, and each of a later window’s two sorts carries its own part of the place', () => {
+    const instance = byPages([
+      { field: 'facts', property: 'status', byValues: ['todo', 'done'] },
+      { field: 'facts', property: 'pages', desc: true },
+    ]);
+    const tail = { id: 'row-b', facts: { status: 'done', pages: 4 }, filedAt: null };
+    const anchor = paging(instance).deriveNextAnchor([{ id: 'row-a', facts: {} }, tail] as any, 2);
+    expect(anchor).toEqual({ values: ['done', 4, null, 'row-b'] });
+
+    const later = paging(instance).buildWindowQuery(anchor, 2) as QueryBuilder<any>;
+    expect(sortNodes(later).map((node) => node.criteria)).toEqual([
+      { field: 'facts', property: 'status', byValues: ['todo', 'done'], after: ['done'] },
+      { field: 'facts', property: 'pages', desc: true, after: [4, null, 'row-b'] },
+    ]);
+    expect(logicalNodes(later)).toEqual([]);
+  });
+
   it('it stands alone, and the rows past its anchor are not counted: each is refused by name', async () => {
     expect(() => byPages([{ field: 'facts', property: 'pages' }, { field: 'filedAt' }])).toThrow(
       /a sort by a property \('pages' of 'facts'\) alone/

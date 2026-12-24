@@ -806,6 +806,8 @@ describe('a read by a property, by what is sent', () => {
   interface Folder extends Record {
     cabinet?: string;
     form?: string | null;
+    /** Copied onto each index row: an order a read can name. */
+    shelved?: string | null;
     facts?: { [property: string]: unknown } | null;
   }
 
@@ -814,8 +816,9 @@ describe('a read by a property, by what is sent', () => {
     public auth: Table<Folder>['auth'] = { db: { all: 'public' } };
     public columns: Table<Folder>['columns'] = withCabinetColumns({
       form: new StringColumn('form'),
+      shelved: new StringColumn('shelved'),
       facts: new ObjectColumn<Folder['facts']>('facts', {
-        propertyIndex: { kind: 'form', columns: withCabinetColumns },
+        propertyIndex: { kind: 'form', columns: withCabinetColumns, include: ['shelved'] },
       }),
     });
     public indexes: Table<Folder>['indexes'] = [{ columns: ['form'] }];
@@ -1111,6 +1114,31 @@ describe('a read by a property, by what is sent', () => {
           .paginate({ start: 0, end: 2 }),
       [],
       /an OR between a property and 'keeper', a column of the row/,
+      0,
+    ],
+    [
+      'a sort by two properties that is not given values of one and then the order of another',
+      () =>
+        new QueryBuilder<Ledger>(ledgerTable.name)
+          .condition({ field: 'form', operator: '=', value: 'letter' })
+          .sort([
+            { field: 'facts', property: 'pages', desc: true },
+            { field: 'facts', property: 'title' },
+          ])
+          .paginate({ start: 0, end: 2 }),
+      [],
+      /a sort by 2 keys/,
+      0,
+    ],
+    [
+      'given values of a sort that hold no value',
+      () =>
+        new QueryBuilder<Ledger>(ledgerTable.name)
+          .condition({ field: 'form', operator: '=', value: 'letter' })
+          .sort([{ field: 'facts', property: 'pages', byValues: [3, null] }])
+          .paginate({ start: 0, end: 2 }),
+      [],
+      /the rows with no value come last by themselves/,
       0,
     ],
   ])(
@@ -1447,5 +1475,139 @@ describe('a read by a property, by what is sent', () => {
     );
     expect(grouped.read[1]).toMatch(/\(`row_id` > @\w+ OR \(`row_id` = @\w+ AND `keeper` = @\w+\)\)/);
     expect(grouped.read[1]).not.toMatch(/\(SELECT/);
+  });
+
+  test('a group of OR as a read’s only narrowing by a property, in the order of an included column: the rule’s query once, then one statement of the index table for each branch, each an equals in that order with the cabinets answered; the rows of the branches come back merged in that order, each once; several values of one property, the same; a branch that is a range is refused by name', async () => {
+    const titleToo = { ...registered('standing'), id: 'property-2', property: 'title', property_type: 'text' };
+    const shelvedAt = (rowId: string, shelved: string) => ({ row_id: rowId, row_shelved: shelved });
+    const folderRow = (id: string) => ({ id, form: 'letter', cabinet: 'c-1' });
+    const byShelf = (cabinets: string[]) =>
+      new QueryBuilder<Folder>(folderTable.name)
+        .condition({ field: 'form', operator: '=', value: 'letter' })
+        .condition({ field: 'cabinet', operator: 'IN', value: cabinets })
+        .sort([{ field: 'shelved' }])
+        .paginate({ start: 0, end: 4 });
+    const driver = new ScriptedReads();
+    driver.answers = [
+      [registered('standing'), titleToo],
+      [{ cabinet_id: 'c-1' }],
+      // the folders of three pages, then the folders titled so: one folder is both
+      [shelvedAt('row-a', 'shelf 1'), shelvedAt('row-c', 'shelf 3')],
+      [shelvedAt('row-b', 'shelf 2'), shelvedAt('row-c', 'shelf 3')],
+      [folderRow('row-c'), folderRow('row-a'), folderRow('row-b')],
+    ];
+
+    const rows = await asACaller(driver, (db) =>
+      db.query(
+        folderTable,
+        byShelf(['c-1', 'c-2']).or([
+          { field: 'facts', property: 'pages', operator: '=', value: 3 },
+          { field: 'facts', property: 'title', operator: '=', value: 'So Titled' },
+        ])
+      )
+    );
+
+    expect(rows.map((row) => row.id)).toEqual(['row-a', 'row-b', 'row-c']);
+    expect(driver.tablesRead()).toEqual([
+      FOLDER_PROPERTIES,
+      cabinetReaderTable.name,
+      FOLDER_INDEX,
+      FOLDER_INDEX,
+      folderTable.name,
+    ]);
+    const [, , ofThreePages, soTitled] = driver.read;
+    expect(ofThreePages).toMatch(/`number_value` = @\w+/);
+    expect(soTitled).toMatch(/`text_value` = @\w+/);
+    expect(driver.bound[3]).toContain('so titled');
+    for (const range of [2, 3]) {
+      expect(driver.read[range]).toMatch(/`cabinet` = @\w+/);
+      expect(driver.read[range]).not.toMatch(/\(SELECT| OR /);
+      expect(driver.read[range]).toMatch(/ORDER BY `row_shelved`/);
+      expect(driver.bound[range]).toContain('c-1');
+    }
+    expect(driver.bound[4]).toContainEqual(['row-a', 'row-b', 'row-c']);
+
+    const severalValues = new ScriptedReads();
+    severalValues.answers = [[registered('standing')], [{ cabinet_id: 'c-1' }]];
+    await asACaller(severalValues, (db) =>
+      db.query(
+        folderTable,
+        byShelf(['c-1']).condition({ field: 'facts', property: 'pages', operator: 'IN', value: [3, 5] })
+      )
+    );
+    expect(severalValues.tablesRead()).toEqual([
+      FOLDER_PROPERTIES,
+      cabinetReaderTable.name,
+      FOLDER_INDEX,
+      FOLDER_INDEX,
+    ]);
+    expect(severalValues.bound[2]).toContain(3);
+    expect(severalValues.bound[3]).toContain(5);
+    expect(severalValues.read[2]).not.toMatch(/ IN UNNEST/);
+
+    const aRange = new ScriptedReads();
+    await expect(
+      asACaller(aRange, (db) =>
+        db.query(
+          folderTable,
+          byShelf(['c-1']).or([
+            { field: 'facts', property: 'pages', operator: '>', value: 3 },
+            { field: 'facts', property: 'title', operator: '=', value: 'So Titled' },
+          ])
+        )
+      )
+    ).rejects.toThrow(/a branch that is a range has no ordered range to merge/);
+    expect(aRange.read).toEqual([]);
+  });
+
+  test('given values of one property, then the order of another: one statement of the index table for each turn the window reaches, each with that turn’s value as a test by the row; a window the first value fills sends what any read sends', async () => {
+    const statusToo = { ...registered('standing'), id: 'property-2', property: 'status', property_type: 'text' };
+    const ledgerRow = (id: string) => ({ id, form: 'letter', keeper: 'ada' });
+    const byStatusThenPages = () =>
+      new QueryBuilder<Ledger>(ledgerTable.name)
+        .condition({ field: 'form', operator: '=', value: 'letter' })
+        .sort([
+          { field: 'facts', property: 'status', byValues: ['To Do', 'done'] },
+          { field: 'facts', property: 'pages', desc: true },
+        ])
+        .paginate({ start: 0, end: 2 });
+    const ledgerIndex = 'read_indexed_ledger_facts_index';
+    const ledgerProperties = 'read_indexed_ledger_facts_properties';
+
+    const filled = new ScriptedReads();
+    filled.answers = [
+      [registered('standing'), statusToo],
+      [indexRowOf('row-9', 9), indexRowOf('row-7', 7)],
+      [ledgerRow('row-9'), ledgerRow('row-7')],
+    ];
+    const first = await asACaller(filled, (db) => db.query(ledgerTable, byStatusThenPages()));
+
+    expect(first.map((row) => row.id)).toEqual(['row-9', 'row-7']);
+    expect(filled.tablesRead()).toEqual([ledgerProperties, ledgerIndex, ledgerTable.name]);
+    // the walked property is the second key; the first key's value is a test by the row
+    expect(filled.read[1]).toContain(`(SELECT \`row_id\` FROM \`${ledgerIndex}\`@{FORCE_INDEX=${ledgerIndex}_row}`);
+    expect(filled.bound[1]).toEqual(expect.arrayContaining(['pages', 'status', 'to do']));
+    expect(filled.bound[1]).not.toContain('done');
+
+    const reached = new ScriptedReads();
+    reached.answers = [
+      [registered('standing'), statusToo],
+      [indexRowOf('row-9', 9)],
+      [ledgerRow('row-9')],
+      [indexRowOf('row-3', 3)],
+      [ledgerRow('row-3')],
+    ];
+    const second = await asACaller(reached, (db) => db.query(ledgerTable, byStatusThenPages()));
+
+    expect(second.map((row) => row.id)).toEqual(['row-9', 'row-3']);
+    expect(reached.tablesRead()).toEqual([
+      ledgerProperties,
+      ledgerIndex,
+      ledgerTable.name,
+      ledgerIndex,
+      ledgerTable.name,
+    ]);
+    expect(reached.bound[3]).toContain('done');
+    expect(reached.bound[3]).not.toContain('to do');
   });
 });

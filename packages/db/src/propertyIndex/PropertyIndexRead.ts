@@ -93,10 +93,24 @@ type Plan = {
   kind: string;
   /** How many rows the caller's window asks for. */
   window: number;
-  /** The property whose range the read walks. */
+  /** The property whose range the read walks; where it merges several ranges, the first one's. */
   property: string;
-  /** The caller's conditions on that property, under the root's AND. */
+  /** The caller's conditions on that property, under the root's AND; none where the read merges ranges. */
   drivingConditions: any[];
+  /**
+   * The ranges the read merges, where it walks more than one: each an equals on a property, read
+   * in the order of an included column. The branches of a group of OR that is the read's only
+   * narrowing by a property are such ranges, and so are several values of one property.
+   */
+  ranges?: { property: string; condition: any }[];
+  /**
+   * The given values the read takes in turn, where its sort gives some (`byValues`): the rows of
+   * the first value, then of the next, after the last the rows of any other value, then the rows
+   * with none; each turn in the walked property's own order. `property` is the walked property
+   * itself (given values alone) or another one (given values, then the walked property's order).
+   * `tail` is that property's value in the last row of the window before, for a later window.
+   */
+  turns?: { property: string; values: unknown[]; tail?: { value: unknown } };
   /** The caller's conditions under the root's AND on each other property: each property is tested by the row. */
   others: { property: string; conditions: any[] }[];
   /** The caller's groups of OR under the root's AND, each branch one condition on a property: each group is tested by the row. */
@@ -163,6 +177,20 @@ type Ruled = {
  * whose branches are each one condition on a property, is a test inside the index table's
  * statement: the row's id is among those a query of the index table answers, read through its
  * index by the row. A group of AND under the root is taken as its parts.
+ *
+ * SEVERAL RANGES ARE MERGED where a read is in the order of an included column and its only
+ * narrowing by a property is a group of OR whose every branch is an equals, or several values of
+ * one property: each branch or value is one ordered range of the read index, read by a statement
+ * of its own, and the ranges are merged in that order with each row once, where one statement of
+ * them all would have the database sort every match. The rule's query is still asked once, and a
+ * later window gives every range the same place.
+ *
+ * GIVEN VALUES ARE TAKEN IN TURN where a sort gives some (`byValues`), of the sorted property
+ * itself or of a first property before the order of a second: the rows of the first given value,
+ * then of the next, after the last the rows of any other value, then the rows with none, each
+ * turn in the walked property's own order. Each turn the window reaches is one statement of the
+ * index table, so a window that the first value fills sends what any read sends. A later window
+ * starts in the turn its place stands in.
  *
  * The rows come back in the index rows' order. Where the caller's read answers fewer rows than ids
  * were read and the window of index rows was full, the next window of index rows is read from the
@@ -234,12 +262,13 @@ export class PropertyIndexRead {
       { field: 'property', operator: '=', value: property },
       ...this.onAnIndexRow(plan, typed(property), conditions),
     ];
-    this.onAnIndexRow(plan, typed(plan.property), plan.drivingConditions).forEach((part) => this.add(indexQb, part));
-    if (plan.after) {
-      // A later window: the index rows past the place the window before it ended at.
-      const place = this.placeOf(plan, typed(plan.property), plan.after);
-      this.add(indexQb, { operator: 'OR', children: this.past(plan.order, place) });
+    if (!plan.ranges) {
+      this.onAnIndexRow(plan, typed(plan.property), plan.drivingConditions).forEach((part) => this.add(indexQb, part));
     }
+    // A later window goes on past the place the window before it ended at.
+    const place = plan.after ? this.placeOf(plan, typed(plan.property), plan.after) : undefined;
+    const turns = plan.turns ? this.inTurn(plan, typed(plan.turns.property)) : undefined;
+    const ranges: any[][] = (plan.ranges ?? []).map((range) => ofProperty(range.property, [range.condition]));
     const byTheRow: any[][] = [
       ...plan.others.map((other) => ofProperty(other.property, other.conditions)),
       ...plan.alternatives.map((branches) => [
@@ -256,13 +285,80 @@ export class PropertyIndexRead {
     for (const test of byTheRow) {
       indexQb.condition({ field: 'rowId', operator: 'IN', value: this.testedByTheRow(plan, indexQb, test) });
     }
+    const pastThePlace = () => ({ operator: 'OR', children: this.past(plan.order, place) });
 
+    if (plan.turns && turns) {
+      // Given values, taken in turn: one statement for each turn the window reaches, each the
+      // statement as it stands here with that turn's own test, in the walked property's order.
+      // The turn a later window starts in goes on past its place; every turn after starts whole.
+      const inTurns: T[] = [];
+      for (let turn = turns.first; turn < turns.tests.length && inTurns.length < plan.window; turn++) {
+        const ofTheTurn = this.copyOf(indexQb);
+        if (plan.turns.property === plan.property) {
+          turns.tests[turn].forEach((part) => this.add(ofTheTurn, part));
+        } else {
+          const byTheRowOfTheTurn = [
+            { field: 'property', operator: '=', value: plan.turns.property },
+            ...turns.tests[turn],
+          ];
+          ofTheTurn.condition({
+            field: 'rowId',
+            operator: 'IN',
+            value: this.testedByTheRow(plan, indexQb, byTheRowOfTheTurn),
+          });
+        }
+        if (turn === turns.first && place) {
+          this.add(ofTheTurn, pastThePlace());
+        }
+        const needed = plan.window - inTurns.length;
+        inTurns.push(...(await this.walked<T>(table, plan, [ofTheTurn], needed, options, send)));
+      }
+      return inTurns;
+    }
+
+    if (place) {
+      this.add(indexQb, pastThePlace());
+    }
+    // What is walked: the one statement, or one statement for each range, each the statement as it
+    // stands here (the rule's values and the tests among its parts) with that range's own equals.
+    const statements: QueryBuilder<any>[] =
+      ranges.length === 0
+        ? [indexQb]
+        : ranges.map((range) => {
+            const ofTheRange = this.copyOf(indexQb);
+            range.forEach((part) => this.add(ofTheRange, part));
+            return ofTheRange;
+          });
+    return await this.walked<T>(table, plan, statements, plan.window, options, send);
+  }
+
+  /**
+   * Walks statements of the index table until `needed` rows are answered or their index rows end:
+   * a window of index rows from each, the rows of those ids through the caller's own read, put in
+   * the index rows' order, and the next window of index rows, twice as long, from the place of
+   * the last one taken where the caller's read answered fewer rows than ids were read. Several
+   * statements are the ranges of one read, merged.
+   */
+  private async walked<T>(
+    table: Table<any>,
+    plan: Plan,
+    statements: QueryBuilder<any>[],
+    needed: number,
+    options: any,
+    send: PropertyIndexReadStatements
+  ): Promise<T[]> {
     const answered: T[] = [];
-    let limit = plan.window;
-    let placeId: string | undefined;
+    let limit = needed;
+    const placeIds: (string | undefined)[] = statements.map(() => undefined);
     for (;;) {
-      indexQb.paginate({ start: 0, end: limit });
-      const indexRows: PropertyIndexRow[] = await send.systemRows(plan.shape.indexTable, indexQb);
+      const read: PropertyIndexRow[][] = [];
+      for (const statement of statements) {
+        statement.paginate({ start: 0, end: limit });
+        read.push(await send.systemRows(plan.shape.indexTable, statement));
+      }
+      // The first `limit` rows of the union are among the first `limit` rows of each range.
+      const union = read.length === 1 ? read[0] : this.merged(plan.order, read);
+      const indexRows = union.slice(0, limit);
       const ids = indexRows.map((indexRow) => indexRow.rowId);
       if (ids.length > 0) {
         const rows: any[] = await send.rows(
@@ -275,23 +371,27 @@ export class PropertyIndexRead {
           byId[row.id] = row;
         }
         for (const id of ids) {
-          if (byId[id] && answered.length < plan.window) {
+          if (byId[id] && answered.length < needed) {
             answered.push(byId[id]);
           }
         }
       }
 
-      if (answered.length >= plan.window || indexRows.length < limit) {
+      const mayHoldMore = union.length > limit || read.some((rows) => rows.length >= limit);
+      if (answered.length >= needed || !mayHoldMore) {
         return answered;
       }
 
-      // The caller's read answered fewer rows than ids were read: the next window of index rows, from the last one's place.
-      if (placeId !== undefined) {
-        this.removePart(indexQb, placeId);
-      }
-      placeId = this.addedPart(indexQb, () =>
-        indexQb.or(this.past(plan.order, indexRows[indexRows.length - 1]) as any)
-      );
+      // The caller's read answered fewer rows than ids were read: the next window of index rows,
+      // from the place of the last one taken, in every statement walked.
+      const last = indexRows[indexRows.length - 1];
+      statements.forEach((statement, index) => {
+        const placeId = placeIds[index];
+        if (placeId !== undefined) {
+          this.removePart(statement, placeId);
+        }
+        placeIds[index] = this.addedPart(statement, () => statement.or(this.past(plan.order, last) as any));
+      });
       limit = limit * 2;
     }
   }
@@ -450,14 +550,38 @@ export class PropertyIndexRead {
       }
       sorts.pop();
     }
+    // Given values, taken in turn: of the sorted property itself, or of a first property before
+    // the order of a second (`byValues`, then a property's own order).
+    const givesValues = (criterion: any): boolean =>
+      Array.isArray(criterion?.byValues) && criterion.byValues.length > 0;
+    let inTurn: any;
+    if (
+      sorts.length === 2 &&
+      sorts[0].property !== undefined &&
+      sorts[1].property !== undefined &&
+      givesValues(sorts[0]) &&
+      !givesValues(sorts[1])
+    ) {
+      inTurn = sorts.shift();
+    }
     if (sorts.length > 1) {
       refuse(
-        `a sort by ${sorts.length} keys; one sort by a property, or by an included column behind a condition on a property, is served`
+        `a sort by ${sorts.length + (inTurn ? 1 : 0)} keys; served are one sort by a property, one by an included column behind a condition on a property, and given values of one property followed by the order of another`
       );
     }
     const sort = sorts[0];
-    if (sort && sort.byValues && sort.byValues.length > 0) {
-      refuse(`a sort by given values; one sort by a property's own order is served`);
+    if (givesValues(sort)) {
+      if (sort.property === undefined) {
+        refuse(
+          `a sort by given values of '${String(sort.field)}', a column of the row; given values are of a property`
+        );
+      }
+      inTurn = sort;
+    }
+    if (inTurn && inTurn.byValues.some((value: unknown) => value === null || value === undefined || value === '')) {
+      refuse(
+        `a sort by given values of the property '${inTurn.property}' gives values; the rows with no value come last by themselves`
+      );
     }
     if (
       sort &&
@@ -472,18 +596,47 @@ export class PropertyIndexRead {
         `the place its order goes on from holds the property's value in a row, the value of each of the ${shape.included.length} included columns in it, and its id`
       );
     }
+    let turns: Plan['turns'];
+    if (inTurn) {
+      turns = { property: inTurn.property, values: inTurn.byValues };
+      if (after !== undefined) {
+        if (inTurn !== sort && (!Array.isArray(inTurn.after) || inTurn.after.length !== 1)) {
+          refuse(
+            `the place an order of two keys goes on from holds, on its first key, the value of the property '${inTurn.property}' in a row`
+          );
+        }
+        turns.tail = { value: inTurn === sort ? after[0] : inTurn.after[0] };
+      }
+    }
 
     // The property whose range the read walks, by a rule and never by a guess at counts: the one
     // the sort names; else the first condition under the root's AND that is an equals; else the
     // first condition there. Each other property is tested by the row.
     const conditions = parts.filter((part) => part.type === 'CONDITION' && part.property !== undefined);
+    const byAnIncludedColumn = sort !== undefined && sort.property === undefined;
+    let ranges: Plan['ranges'];
     if (!(sort && sort.property !== undefined) && conditions.length === 0) {
-      refuse(
-        `a group of OR is its only narrowing by a property; a read by a property walks the range of one property, which its sort or a condition under its root's AND names, and tests a group of OR beside it`
-      );
+      // A group of OR is the read's only narrowing by a property. Each of its branches that is an
+      // equals is one ordered range of the read index, in the order of an included column: the
+      // ranges are merged. Any further group is a test by the row, in every range.
+      if (!byAnIncludedColumn) {
+        refuse(
+          `a group of OR is its only narrowing by a property; it is then read in the order of an included column, which its sort names: each branch is one range of that order, and the ranges are merged`
+        );
+      }
+      const branches = alternatives.shift() as any[];
+      for (const branch of branches) {
+        if (branch.operator !== '=' || branch.value === null || branch.value === undefined || branch.value === '') {
+          refuse(
+            `a group of OR that is its only narrowing by a property has an equals on a value in every branch; a branch that is a range has no ordered range to merge`
+          );
+        }
+      }
+      ranges = branches.map((branch) => ({ property: branch.property, condition: branch }));
     }
-    const drivingName: string =
-      sort && sort.property !== undefined
+    const drivingName: string = ranges
+      ? ranges[0].property
+      : sort && sort.property !== undefined
         ? sort.property
         : (conditions.filter((condition) => condition.operator === '=')[0] ?? conditions[0]).property;
     const others: Plan['others'] = [];
@@ -494,6 +647,24 @@ export class PropertyIndexRead {
       } else {
         others.push({ property: condition.property, conditions: [condition] });
       }
+    }
+    let drivingConditions = ranges ? [] : conditions.filter((condition) => condition.property === drivingName);
+    // One of several values of the walked property, in the order of an included column: each
+    // value is one ordered range of the read index, and the ranges are merged, where one
+    // statement of them all would have the database sort every match.
+    const several = drivingConditions.length === 1 ? drivingConditions[0] : undefined;
+    if (
+      byAnIncludedColumn &&
+      several &&
+      several.operator === 'IN' &&
+      Array.isArray(several.value) &&
+      several.value.length > 1
+    ) {
+      ranges = several.value.map((value: unknown) => ({
+        property: drivingName,
+        condition: { ...several, operator: '=', value },
+      }));
+      drivingConditions = [];
     }
 
     const valueDesc = sort && sort.property !== undefined ? !!sort.desc : true;
@@ -520,7 +691,9 @@ export class PropertyIndexRead {
       kind,
       window,
       property: drivingName,
-      drivingConditions: conditions.filter((condition) => condition.property === drivingName),
+      drivingConditions,
+      ranges,
+      turns,
       others,
       alternatives,
       copied,
@@ -540,9 +713,15 @@ export class PropertyIndexRead {
    * read, round by round.
    */
   private indexBuilder(plan: Plan): QueryBuilder<any> {
-    const indexQb = new QueryBuilder<any>(plan.shape.indexTable.name)
-      .condition({ field: 'kind', operator: '=', value: plan.kind })
-      .condition({ field: 'property', operator: '=', value: plan.property });
+    const indexQb = new QueryBuilder<any>(plan.shape.indexTable.name).condition({
+      field: 'kind',
+      operator: '=',
+      value: plan.kind,
+    });
+    if (!plan.ranges) {
+      // A read that merges ranges names a property in each range: see `answered`.
+      indexQb.condition({ field: 'property', operator: '=', value: plan.property });
+    }
     for (const condition of plan.copied) {
       indexQb.condition(
         {
@@ -898,6 +1077,8 @@ export class PropertyIndexRead {
     const named: string[] = [];
     for (const property of [
       plan.property,
+      ...(plan.turns ? [plan.turns.property] : []),
+      ...(plan.ranges ?? []).map((range) => range.property),
       ...plan.others.map((other) => other.property),
       ...plan.alternatives.reduce((all, branches) => all.concat(branches), []).map((branch) => branch.property),
     ]) {
@@ -954,6 +1135,46 @@ export class PropertyIndexRead {
     return inner.throughIndex(plan.shape.rowIndex);
   }
 
+  /**
+   * The turns of a sort by given values (`Plan.turns`): what an index row of that property holds
+   * in each turn, in the order the turns are read: one turn for each given value, each value
+   * once; then the rows of any other value; then the rows with none. `first` is the turn a later
+   * window starts in: the one the tail row of the window before stands in, by the one reading of
+   * a property's value that the keeper writes by.
+   */
+  private inTurn(plan: Plan, typed: TypedProperty): { tests: any[][]; first: number } {
+    const refuse = (reason: string): never => {
+      throw new PropertyReadRefusedError(plan.tableName, plan.shape.column, reason);
+    };
+    const { values, tail } = plan.turns as NonNullable<Plan['turns']>;
+    const keyOf = (value: unknown): unknown => (value instanceof Date ? value.getTime() : value);
+    const given: unknown[] = [];
+    const keys: unknown[] = [];
+    for (const value of values) {
+      const key = keyOf(this.compared(typed, value, refuse));
+      if (!keys.includes(key)) {
+        keys.push(key);
+        given.push(value);
+      }
+    }
+    const ofOne = (condition: { operator: string; value?: unknown }) =>
+      this.onAnIndexRow(plan, typed, [{ ...condition, property: typed.property, caseSensitive: false }]);
+    const tests: any[][] = [
+      ...given.map((value) => ofOne({ operator: '=', value })),
+      ofOne({ operator: 'NOT IN', value: given }),
+      ofOne({ operator: 'IS NULL' }),
+    ];
+
+    let first = 0;
+    if (tail) {
+      const held = this.values.of(typed.type, tail.value);
+      const heldKey =
+        typed.type === 'text' ? held.textValue : typed.type === 'number' ? held.numberValue : held.timeValue.valueOf();
+      first = held.empty ? given.length + 1 : keys.includes(heldKey) ? keys.indexOf(heldKey) : given.length;
+    }
+    return { tests, first };
+  }
+
   /** Adds a condition, or a group of them, under a builder's root; the library's own conditions are exact. */
   private add(qb: QueryBuilder<any>, part: any): void {
     if (part.children) {
@@ -961,6 +1182,88 @@ export class PropertyIndexRead {
     } else {
       qb.condition(part);
     }
+  }
+
+  /**
+   * A builder of the index table that holds what another holds under its root, part for part,
+   * but for its window: one statement for each range of a read that merges ranges. The values of
+   * its conditions are the other's own, a query inside it among them: nothing writes to them.
+   */
+  private copyOf(indexQb: QueryBuilder<any>): QueryBuilder<any> {
+    const copy = new QueryBuilder<any>(indexQb.tableName);
+    const described = (id: string): any => {
+      const node: any = indexQb.graph.node(id);
+      return node.type === 'LOGICAL'
+        ? { operator: node.operator, children: (indexQb.graph.successors(id) || []).map(described) }
+        : { field: node.field, operator: node.operator, value: node.empty ? [] : node.value };
+    };
+    for (const id of indexQb.graph.successors(indexQb.rootId) || []) {
+      const node: any = indexQb.graph.node(id);
+      if (node.type === 'CONDITION') {
+        copy.condition(described(id), undefined, node.caseSensitive !== false);
+      } else if (node.type === 'LOGICAL') {
+        copy.logicalGroup(node.operator, described(id).children);
+      } else if (node.type === 'SELECT') {
+        copy.select({ fields: node.fields });
+      } else if (node.type === 'SORT') {
+        copy.sort([node.criteria]);
+      } else if (node.type === 'THROUGH_INDEX') {
+        copy.throughIndex(node.name);
+      }
+    }
+    // The index table's rule was run on the builder this one is made from; it is not run again.
+    copy.columnTransformsApplied = indexQb.columnTransformsApplied;
+    return copy;
+  }
+
+  /**
+   * The index rows of several ranges as one list in the order they were each read in, a row once:
+   * a row that stands in more than one range holds the same place in each, since the columns of
+   * the order are copies of one row.
+   */
+  private merged(order: OrderPart[], ranges: PropertyIndexRow[][]): PropertyIndexRow[] {
+    const stored = (value: unknown): unknown =>
+      value !== null && typeof value === 'object' && typeof (value as { toDate?: unknown }).toDate === 'function'
+        ? (value as { toDate: () => Date }).toDate().getTime()
+        : value instanceof Date
+          ? value.getTime()
+          : value ?? null;
+    // As the database orders a column: nothing held first, a text by its code points.
+    const compared = (a: unknown, b: unknown): number => {
+      if (a === null || b === null) {
+        return a === b ? 0 : a === null ? -1 : 1;
+      }
+      if (typeof a === 'string' && typeof b === 'string') {
+        const [pointsOfA, pointsOfB] = [Array.from(a), Array.from(b)];
+        for (let i = 0; i < pointsOfA.length && i < pointsOfB.length; i++) {
+          const difference = (pointsOfA[i].codePointAt(0) as number) - (pointsOfB[i].codePointAt(0) as number);
+          if (difference !== 0) {
+            return difference;
+          }
+        }
+        return pointsOfA.length - pointsOfB.length;
+      }
+      return (a as number) < (b as number) ? -1 : (a as number) > (b as number) ? 1 : 0;
+    };
+    const inOrder = (a: any, b: any): number => {
+      for (const part of order) {
+        const difference = compared(stored(a[part.field]), stored(b[part.field]));
+        if (difference !== 0) {
+          return part.desc ? -difference : difference;
+        }
+      }
+      return 0;
+    };
+
+    const seen: { [rowId: string]: true } = {};
+    const once: PropertyIndexRow[] = [];
+    for (const indexRow of ranges.reduce((all, rows) => all.concat(rows), [] as PropertyIndexRow[])) {
+      if (!seen[indexRow.rowId]) {
+        seen[indexRow.rowId] = true;
+        once.push(indexRow);
+      }
+    }
+    return once.sort(inOrder);
   }
 
   /**
