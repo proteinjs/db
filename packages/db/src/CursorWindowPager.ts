@@ -49,21 +49,27 @@ export type AnchoredWindow<T> = {
  * column the index includes, then the row's id, with the rows that have no value for the property
  * last. The anchor is what the tail row held in that order, and the next window's sort carries it
  * as the place to go on from (`PropertySort.after`): no cursor condition is written, and the
- * windows go on into the rows with no value. Such a sort stands alone, and `countPast` is not
- * served for it.
+ * windows go on into the rows with no value. Such a sort stands alone, or behind given values of
+ * another property of the same column (`byValues`), which are then taken in turn: the anchor
+ * holds that property's value in the tail row as well. `countPast` is not served for a sort by a
+ * property.
  */
 export class CursorWindowPager<T extends Record> {
   private effectiveSort: SortCriteria<T>[];
-  /** The consumer's sort by a property, where it names one: the windows are then paged in the property index's own order. */
-  private propertySort?: PropertySort<T>;
+  /**
+   * The consumer's sort by a property, where it names one: the windows are then paged in the
+   * property index's own order. Two where given values of a first property come before the order
+   * of a second.
+   */
+  private propertySorts?: PropertySort<T>[];
 
   /**
    * @param table the table to load windows from
    * @param createQuery factory producing a FRESH conditions-only QueryBuilder per call —
    *   every window builds its own to hang the cursor conditions, sort, and pagination on
    * @param sort the consumer's sort criteria; the effective sort appends the `id` tiebreak.
-   *   Omitted/empty = pure `id` order (the complete-iteration default). One sort by a property
-   *   stands alone.
+   *   Omitted/empty = pure `id` order (the complete-iteration default). A sort by a property
+   *   stands alone, or behind given values of another property.
    * @param options `db` to ride a specific Db (scoped/system/transactional); defaults to
    *   `getDb()` per window. `queryOptions` pass through to every window query.
    */
@@ -73,8 +79,8 @@ export class CursorWindowPager<T extends Record> {
     sort?: Array<SortCriteria<T> | PropertySort<T>>,
     private options?: { db?: Db; queryOptions?: QueryOptions<T> }
   ) {
-    this.propertySort = this.sortByAProperty(sort ?? []);
-    this.effectiveSort = this.normalizeSort(this.propertySort ? [] : ((sort ?? []) as SortCriteria<T>[]));
+    this.propertySorts = this.sortsByAProperty(sort ?? []);
+    this.effectiveSort = this.normalizeSort(this.propertySorts ? [] : ((sort ?? []) as SortCriteria<T>[]));
   }
 
   /** Load one window: the first when `anchor` is null, otherwise the rows past the anchor. */
@@ -98,9 +104,10 @@ export class CursorWindowPager<T extends Record> {
    * count where a guess would refill or collapse later.
    */
   async countPast(anchor: CursorAnchor | null): Promise<number> {
-    if (this.propertySort) {
+    if (this.propertySorts) {
+      const [sort] = this.propertySorts;
       throw new Error(
-        `Cursor windows cannot count the rows past an anchor in an order by a property ('${this.propertySort.property}' of '${String(this.propertySort.field)}'): a count by a property is not served`
+        `Cursor windows cannot count the rows past an anchor in an order by a property ('${sort.property}' of '${String(sort.field)}'): a count by a property is not served`
       );
     }
 
@@ -122,10 +129,20 @@ export class CursorWindowPager<T extends Record> {
 
   private buildWindowQuery(anchor: CursorAnchor | null, windowSize: number): QueryBuilder<T> {
     const qb = this.createQuery();
-    if (this.propertySort) {
-      // The order is the property index's own: the sort itself carries the place a later window goes on from.
-      const sort: PropertySort<T> = anchor ? { ...this.propertySort, after: anchor.values } : this.propertySort;
-      return qb.sort([sort]).paginate({ start: 0, end: windowSize });
+    if (this.propertySorts) {
+      // The order is the property index's own: the sort itself carries the place a later window
+      // goes on from. Behind given values of another property, that property's sort carries its
+      // own value in the tail row, which says the turn the window starts in.
+      const [first, second] = this.propertySorts;
+      const sorts: PropertySort<T>[] = !anchor
+        ? this.propertySorts
+        : second
+          ? [
+              { ...first, after: [anchor.values[0]] },
+              { ...second, after: anchor.values.slice(1) },
+            ]
+          : [{ ...first, after: anchor.values }];
+      return qb.sort(sorts).paginate({ start: 0, end: windowSize });
     }
     if (anchor) {
       qb.or(this.anchorConditions(anchor));
@@ -165,18 +182,17 @@ export class CursorWindowPager<T extends Record> {
     }
 
     const tail = rows[rows.length - 1] as unknown as { [field: string]: unknown };
-    if (this.propertySort) {
-      // What the tail row held in the property index's order: the property's value as its JSON
-      // holds it, each included column's value, its id. A row with no value has a place too.
-      const column = String(this.propertySort.field);
+    if (this.propertySorts) {
+      // What the tail row held in the property index's order: the walked property's value as its
+      // JSON holds it, each included column's value, its id. A row with no value has a place too.
+      // Behind given values of another property, that property's value in the tail row leads.
+      const walked = this.propertySorts[this.propertySorts.length - 1];
+      const column = String(walked.field);
       const json = tail[column] as { [property: string]: unknown } | null | undefined;
       const included = new PropertyIndexSchema().shapeOf(this.table, column).included;
+      const place = [json?.[walked.property] ?? null, ...included.map((copied) => tail[copied.base] ?? null), tail.id];
       return {
-        values: [
-          json?.[this.propertySort.property] ?? null,
-          ...included.map((copied) => tail[copied.base] ?? null),
-          tail.id,
-        ],
+        values: this.propertySorts.length === 2 ? [json?.[this.propertySorts[0].property] ?? null, ...place] : place,
       };
     }
 
@@ -191,10 +207,11 @@ export class CursorWindowPager<T extends Record> {
   }
 
   /**
-   * The consumer's sort by a property, where its criteria name one. It stands alone: the order is
-   * the property index's own, which ends at the row's id, so no other axis can join it.
+   * The consumer's sort by a property, where its criteria name one. It stands alone, or behind
+   * given values of another property (`byValues`): the order is the property index's own, which
+   * ends at the row's id, so no other axis can join it.
    */
-  private sortByAProperty(sort: Array<SortCriteria<T> | PropertySort<T>>): PropertySort<T> | undefined {
+  private sortsByAProperty(sort: Array<SortCriteria<T> | PropertySort<T>>): PropertySort<T>[] | undefined {
     const named = sort.filter(
       (criterion) => (criterion as PropertySort<T>).property !== undefined
     ) as PropertySort<T>[];
@@ -203,18 +220,16 @@ export class CursorWindowPager<T extends Record> {
     }
 
     const criterion = named[0];
-    if (sort.length > 1) {
+    const givesValues = (given: PropertySort<T>) => Array.isArray(given.byValues) && given.byValues.length > 0;
+    const valuesThenAnOrder =
+      sort.length === 2 && named.length === 2 && givesValues(named[0]) && !givesValues(named[1]);
+    if (sort.length > 1 && !valuesThenAnOrder) {
       throw new Error(
-        `Cursor windows page a sort by a property ('${criterion.property}' of '${String(criterion.field)}') alone: its order is the property index's own, which ends at the row's id`
-      );
-    }
-    if (criterion.byValues && criterion.byValues.length > 0) {
-      throw new Error(
-        `Cursor windows cannot page a byValues sort (property '${criterion.property}' of '${String(criterion.field)}')`
+        `Cursor windows page a sort by a property ('${criterion.property}' of '${String(criterion.field)}') alone, or behind given values of another property: its order is the property index's own, which ends at the row's id`
       );
     }
 
-    return criterion;
+    return named;
   }
 
   private normalizeSort(sort: SortCriteria<T>[]): SortCriteria<T>[] {

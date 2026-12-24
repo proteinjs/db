@@ -1113,6 +1113,115 @@ describe('a table whose JSON column declares a property index', () => {
       expect([...first.rows, ...second.rows].map((row) => moment(row.filedAt).utc().date())).toEqual([12, 11, 10]);
       expect(second.nextAnchor).toBeNull();
     });
+
+    test('a group of OR as a read’s only narrowing by a property, and several values of one property, in the order of an included column: each row once, in that order, either way, cut to the window; the pager goes on from the last row', async () => {
+      await standing(letter, 'pages', 'number');
+      await standing(letter, 'title', 'text');
+      const filedOn = (day: number) => moment.utc(`2026-12-${day}T00:00:00Z`);
+      for (const [pages, title, day] of [
+        [3, 'x', 10],
+        [3, 'a', 12],
+        [1, 'x', 11],
+        [2, 'b', 15],
+        [1, 'c', 19],
+      ] as [number, string, number][]) {
+        await db.insert(entries, { form: letter, filedAt: filedOn(day), fields: { pages, title } });
+      }
+      const daysOf = (rows: Entry[]) => rows.map((row) => moment(row.filedAt).utc().date());
+      // One letter has three pages and is titled so: it stands in both branches.
+      const ofThreePagesOrTitledX = () =>
+        letters().or([
+          { field: 'fields', property: 'pages', operator: '=', value: 3 },
+          { field: 'fields', property: 'title', operator: '=', value: 'X' },
+        ]);
+      const newestFirst = [{ field: 'filedAt' as const, desc: true }];
+      const read = async (qb: QueryBuilder<Entry>, window: number): Promise<number[]> =>
+        daysOf(await db.query(entries, qb.paginate({ start: 0, end: window })));
+
+      expect(await read(ofThreePagesOrTitledX().sort(newestFirst), 10)).toEqual([12, 11, 10]);
+      expect(await read(ofThreePagesOrTitledX().sort([{ field: 'filedAt' }]), 10)).toEqual([10, 11, 12]);
+      expect(await read(ofThreePagesOrTitledX().sort(newestFirst), 2)).toEqual([12, 11]);
+      expect(
+        await read(
+          letters()
+            .condition({ field: 'fields', property: 'pages', operator: 'IN', value: [3, 1] })
+            .sort(newestFirst),
+          10
+        )
+      ).toEqual([19, 12, 11, 10]);
+
+      const pager = new CursorWindowPager<Entry>(entries, ofThreePagesOrTitledX, newestFirst, { db });
+      const first = await pager.loadWindow(null, 2);
+      const second = await pager.loadWindow(first.nextAnchor, 2);
+      expect([daysOf(first.rows), daysOf(second.rows), second.nextAnchor]).toEqual([[12, 11], [10], null]);
+    });
+
+    test('given values of a property are taken in turn: the rows of each given value in the order given, then of any other value, then those with none, each turn in a second property’s order; the pager goes on from the turn a window ended in; given values alone, the same', async () => {
+      await standing(letter, 'status', 'text');
+      await standing(letter, 'pages', 'number');
+      for (const [status, pages] of [
+        ['done', 1],
+        ['todo', 2],
+        ['doing', 3],
+        ['todo', 5],
+        [null, 9],
+        ['Done', 4],
+        ['later', 6],
+        ['todo', null],
+      ] as [string | null, number | null][]) {
+        const fields = { ...(status === null ? {} : { status }), ...(pages === null ? {} : { pages }) };
+        await db.insert(entries, { form: letter, fields });
+      }
+      const told = (rows: Entry[]) => rows.map((row) => [row.fields?.status ?? null, row.fields?.pages ?? null]);
+      const byStatusThenPages = [
+        { field: 'fields' as const, property: 'status', byValues: ['todo', 'doing', 'done'] },
+        { field: 'fields' as const, property: 'pages', desc: true },
+      ];
+
+      const whole: Entry[] = await db.query(entries, letters().sort(byStatusThenPages).paginate({ start: 0, end: 20 }));
+      expect(told(whole)).toEqual([
+        ['todo', 5],
+        ['todo', 2],
+        ['todo', null],
+        ['doing', 3],
+        ['Done', 4],
+        ['done', 1],
+        ['later', 6],
+        [null, 9],
+      ]);
+      // A window that the first given value fills.
+      expect(told(await db.query(entries, letters().sort(byStatusThenPages).paginate({ start: 0, end: 2 })))).toEqual([
+        ['todo', 5],
+        ['todo', 2],
+      ]);
+
+      const pager = new CursorWindowPager<Entry>(entries, letters, byStatusThenPages, { db });
+      const paged: unknown[][] = [];
+      let anchor: CursorAnchor | null = null;
+      for (let windows = 0; windows < 10; windows++) {
+        const window: { rows: Entry[]; nextAnchor: CursorAnchor | null } = await pager.loadWindow(anchor, 3);
+        paged.push(...told(window.rows));
+        anchor = window.nextAnchor;
+        if (anchor === null) {
+          break;
+        }
+      }
+      expect(paged).toEqual(told(whole));
+
+      // Given values alone: each turn in the property's own order, here smallest first among the other values.
+      const byStatus = [{ field: 'fields' as const, property: 'status', byValues: ['doing', 'todo'] }];
+      const statuses: Entry[] = await db.query(entries, letters().sort(byStatus).paginate({ start: 0, end: 20 }));
+      expect(statuses.map((row) => (row.fields?.status ? String(row.fields.status).toLowerCase() : null))).toEqual([
+        'doing',
+        'todo',
+        'todo',
+        'todo',
+        'done',
+        'done',
+        'later',
+        null,
+      ]);
+    });
   });
 
   describe('a table whose rows belong to a record that several people read', () => {
