@@ -8,7 +8,18 @@
  */
 import moment from 'moment';
 import { QueryBuilder } from '@proteinjs/db-query';
-import { AnchoredWindow, CursorAnchor, CursorWindowPager, Db, SortCriteria, Table } from '@proteinjs/db';
+import {
+  AnchoredWindow,
+  CursorAnchor,
+  CursorWindowPager,
+  DateTimeColumn,
+  Db,
+  ObjectColumn,
+  SortCriteria,
+  StringColumn,
+  Table,
+  withRecordColumns,
+} from '@proteinjs/db';
 // Load the reflection source graph so the house Serializer's custom serializers (moments)
 // are registered — anchor encode/decode fidelity rides them.
 import '../generated/index';
@@ -228,5 +239,56 @@ describe('countPast — the rows past an anchor, counted under the windows’ ow
     staged.count = 0;
     await instance.countPast(null);
     expect(conditionNodes(counted[0])).toHaveLength(0);
+  });
+});
+
+describe('a sort by a property of a column’s JSON value', () => {
+  /** A table whose JSON column declares a property index that includes one of its columns. */
+  const sheets = new (class extends Table<any> {
+    name = 'pager_test_sheet';
+    columns = withRecordColumns<any>({
+      form: new StringColumn('form'),
+      filedAt: new DateTimeColumn('filed_at'),
+      facts: new ObjectColumn('facts', {
+        propertyIndex: { kind: 'form', include: [{ column: 'filedAt', desc: true }] },
+      }),
+    });
+    indexes = [{ columns: ['form'] }];
+  })() as Table<any>;
+  const byPages = (sort: any[] = [{ field: 'facts', property: 'pages', desc: true }]) =>
+    new CursorWindowPager<any>(sheets, () => new QueryBuilder<any>(sheets.name), sort, { db: stubDb });
+  const paging = (instance: CursorWindowPager<any>) => instance as unknown as PagerInternals;
+
+  beforeEach(() => {
+    counted.length = 0;
+  });
+
+  it('the windows are paged in the property index’s own order: the first window’s sort is the consumer’s own; a later window’s sort carries what the tail row held (the property’s value, each included column’s, its id) as the place to go on from, and no cursor condition is written; a tail row with no value for the property anchors too', () => {
+    const instance = byPages();
+    const first = paging(instance).buildWindowQuery(null, 2) as QueryBuilder<any>;
+    expect(sortNodes(first).map((node) => node.criteria)).toEqual([{ field: 'facts', property: 'pages', desc: true }]);
+
+    const filedAt = moment.utc('2026-12-24T08:00:00Z');
+    const tail = { id: 'row-b', facts: { title: 'no pages' }, filedAt };
+    const anchor = paging(instance).deriveNextAnchor([{ id: 'row-a', facts: { pages: 3 } }, tail] as any, 2);
+    expect(anchor).toEqual({ values: [null, filedAt, 'row-b'] });
+
+    const later = paging(instance).buildWindowQuery(anchor, 2) as QueryBuilder<any>;
+    expect(sortNodes(later).map((node) => node.criteria)).toEqual([
+      { field: 'facts', property: 'pages', desc: true, after: [null, filedAt, 'row-b'] },
+    ]);
+    expect(logicalNodes(later)).toEqual([]);
+    expect(conditionNodes(later)).toEqual([]);
+    expect(paginationNode(later)).toMatchObject({ start: 0, end: 2 });
+  });
+
+  it('it stands alone, and the rows past its anchor are not counted: each is refused by name', async () => {
+    expect(() => byPages([{ field: 'facts', property: 'pages' }, { field: 'filedAt' }])).toThrow(
+      /a sort by a property \('pages' of 'facts'\) alone/
+    );
+    await expect(byPages().countPast(null)).rejects.toThrow(
+      /cannot count the rows past an anchor in an order by a property \('pages' of 'facts'\)/
+    );
+    expect(counted).toEqual([]);
   });
 });

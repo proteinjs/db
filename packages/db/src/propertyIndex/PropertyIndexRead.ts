@@ -103,8 +103,20 @@ type Plan = {
   alternatives: any[][];
   /** The caller's conditions on columns of the row that the index rows hold, by the index table's property. */
   copied: { field: string; operator: string; value: unknown; empty: boolean; caseSensitive: boolean }[];
+  /**
+   * The caller's groups of OR under the root's AND whose every condition, at any depth, is on a
+   * column of the row that the index rows hold: each as it was written, on the index rows' copies.
+   * The pager's own way on from a place in an order by an included column is one.
+   */
+  copiedGroups: any[];
   /** Whether a condition under the root's AND is a list that is empty: the read then answers no rows. */
   matchesNothing: boolean;
+  /**
+   * The place a later window goes on from, where the sort by the property names one
+   * (`PropertySort.after`): the property's value in the last row of the window before, each
+   * included column's value in it, and its id.
+   */
+  after?: unknown[];
   order: OrderPart[];
   /** The name of the read index the statement names. */
   index: string;
@@ -223,6 +235,11 @@ export class PropertyIndexRead {
       ...this.onAnIndexRow(plan, typed(property), conditions),
     ];
     this.onAnIndexRow(plan, typed(plan.property), plan.drivingConditions).forEach((part) => this.add(indexQb, part));
+    if (plan.after) {
+      // A later window: the index rows past the place the window before it ended at.
+      const place = this.placeOf(plan, typed(plan.property), plan.after);
+      this.add(indexQb, { operator: 'OR', children: this.past(plan.order, place) });
+    }
     const byTheRow: any[][] = [
       ...plan.others.map((other) => ofProperty(other.property, other.conditions)),
       ...plan.alternatives.map((branches) => [
@@ -290,16 +307,16 @@ export class PropertyIndexRead {
       if (node.type === 'LOGICAL' && node.operator === 'AND') {
         children.forEach(taken);
       } else if (node.type === 'LOGICAL') {
-        parts.push({ type: 'LOGICAL', branches: children.map((childId) => qb.graph.node(childId)) });
+        parts.push({ type: 'LOGICAL', id, branches: children.map((childId) => qb.graph.node(childId)) });
       } else {
         parts.push(node);
       }
     };
     (qb.graph.successors(qb.rootId) || []).forEach(taken);
-    const alternatives: any[][] = parts.filter((part) => part.type === 'LOGICAL').map((part) => part.branches);
+    const groups: any[] = parts.filter((part) => part.type === 'LOGICAL');
     const propertyParts = [
       ...parts.filter((part) => part.type === 'CONDITION' && part.property !== undefined),
-      ...alternatives.reduce((all, branches) => all.concat(branches), []).filter((branch) => branch.property),
+      ...groups.reduce((all, group) => all.concat(group.branches), []).filter((branch: any) => branch.property),
       ...parts
         .filter((part) => part.type === 'SORT' && part.criteria?.property !== undefined)
         .map((part) => part.criteria),
@@ -320,18 +337,6 @@ export class PropertyIndexRead {
     for (const part of parts) {
       if (['SELECT', 'AGGREGATE', 'GROUP_BY', 'TIME_BUCKET', 'THROUGH_INDEX'].includes(part.type)) {
         refuse(`a select, an aggregate, a group-by, a time bucket or a named index is not served; ${served}`);
-      }
-    }
-    for (const branch of alternatives.reduce((all, branches) => all.concat(branches), [])) {
-      if (branch.type !== 'CONDITION') {
-        refuse(
-          `a branch of an OR that is itself a group is not served; each branch of an OR is one condition on a property of '${column}'`
-        );
-      }
-      if (branch.property === undefined) {
-        refuse(
-          `an OR between a property and '${String(branch.field)}', a column of the row, is not served; each branch of an OR is one condition on a property of '${column}'`
-        );
       }
     }
 
@@ -388,6 +393,51 @@ export class PropertyIndexRead {
       return refuse(`it gives no kind; the kind '${shape.kind}' is given as an equals at its root`);
     }
 
+    // The groups of OR. One whose every condition, at any depth, is on a column the index rows
+    // hold stands on the statement itself, as it was written, on the copies. Any other is a test
+    // by the row: each of its branches is one condition on a property.
+    const leavesOf = (id: string): any[] => {
+      const node: any = qb.graph.node(id);
+      return node.type === 'CONDITION'
+        ? [node]
+        : (qb.graph.successors(id) || []).reduce((all: any[], childId: string) => all.concat(leavesOf(childId)), []);
+    };
+    const onTheCopies = (id: string): any => {
+      const node: any = qb.graph.node(id);
+      if (node.type !== 'CONDITION') {
+        return { operator: node.operator, children: (qb.graph.successors(id) || []).map(onTheCopies) };
+      }
+      const field = String(node.field);
+      if (!Object.prototype.hasOwnProperty.call(copiedFields, field)) {
+        refuse(`a condition on '${field}', a column its index rows do not hold; ${holds}`);
+      }
+      if (isInstanceOf(node.value, QueryBuilder)) {
+        refuse(`a condition on '${field}' whose value is a query; ${holds}, each compared with values`);
+      }
+      return { field: copiedFields[field], operator: node.operator, value: node.empty ? [] : node.value };
+    };
+    const copiedGroups: any[] = [];
+    const alternatives: any[][] = [];
+    for (const group of groups) {
+      if (leavesOf(group.id).every((leaf) => leaf.property === undefined)) {
+        copiedGroups.push(onTheCopies(group.id));
+        continue;
+      }
+      for (const branch of group.branches) {
+        if (branch.type !== 'CONDITION') {
+          refuse(
+            `a branch of an OR that is itself a group is not served where the group names a property; each branch of such an OR is one condition on a property of '${column}'`
+          );
+        }
+        if (branch.property === undefined) {
+          refuse(
+            `an OR between a property and '${String(branch.field)}', a column of the row, is not served; each branch of an OR is one condition on a property of '${column}', or every condition of the group is on a column its index rows hold`
+          );
+        }
+      }
+      alternatives.push(group.branches);
+    }
+
     // The sort: one, by a property or by an included column; `id` smallest first may follow it.
     const sorts: any[] = parts.filter((part) => part.type === 'SORT').map((part) => part.criteria);
     if (
@@ -415,6 +465,12 @@ export class PropertyIndexRead {
       !shape.included.some((included) => included.base === String(sort.field))
     ) {
       refuse(`a sort by '${String(sort.field)}', a column its index rows do not hold in their order; ${holds}`);
+    }
+    const after: unknown[] | undefined = sort && sort.property !== undefined ? sort.after : undefined;
+    if (after !== undefined && (!Array.isArray(after) || after.length !== shape.included.length + 2)) {
+      refuse(
+        `the place its order goes on from holds the property's value in a row, the value of each of the ${shape.included.length} included columns in it, and its id`
+      );
     }
 
     // The property whose range the read walks, by a rule and never by a guess at counts: the one
@@ -468,7 +524,9 @@ export class PropertyIndexRead {
       others,
       alternatives,
       copied,
+      copiedGroups,
       matchesNothing: parts.some((part) => part.type === 'CONDITION' && part.empty === true),
+      after,
       order,
       index: valueDesc ? shape.readIndexes.down : shape.readIndexes.up ?? shape.readIndexes.down,
     };
@@ -496,6 +554,7 @@ export class PropertyIndexRead {
         condition.caseSensitive
       );
     }
+    plan.copiedGroups.forEach((group) => this.add(indexQb, group));
 
     return indexQb
       .select({ fields: plan.order.map((part) => part.field) })
@@ -951,6 +1010,28 @@ export class PropertyIndexRead {
       const node: any = qb.graph.node(id);
       return node?.type === 'CONDITION' && node.empty === true;
     });
+  }
+
+  /**
+   * A row's place in the order of a read's index rows, from what the row itself held
+   * (`PropertySort.after`): its index row of the walked property holds exactly this, since the
+   * property's value is read here by the one reading the keeper writes by, and the included
+   * columns' copies are the row's own values. A row with no value for the property has a place
+   * too, among the rows with none.
+   */
+  private placeOf(plan: Plan, typed: TypedProperty, after: unknown[]): { [field: string]: unknown } {
+    const value = this.values.of(typed.type, after[0]);
+    const place: { [field: string]: unknown } = {
+      empty: value.empty,
+      textValue: value.textValue,
+      numberValue: value.numberValue,
+      timeValue: value.timeValue,
+      rowId: after[after.length - 1],
+    };
+    plan.shape.included.forEach((included, index) => {
+      place[included.copy] = after[index + 1];
+    });
+    return place;
   }
 
   /**
