@@ -6,6 +6,7 @@ import { ColumnQueryTransform, QueryBuilder, SortCriteria } from '@proteinjs/db-
 import { Identity, TableOperationsAuth } from './auth/TableAuth';
 import { Db } from './Db';
 import { EncryptionDerivedTableRegistry } from './encryption/EncryptionDerivedTableRegistry';
+import type { PropertyIndexDeclaration } from './propertyIndex/PropertyIndexDeclaration';
 
 export const isTable = (obj: any) => obj.__serializerId === TableSerializerId;
 
@@ -15,13 +16,14 @@ export const tableByName = (name: string) => {
   const tables = getTables();
   for (const table of tables) {
     if (table.name == name) {
-      return ensureEncryptionSchema(table);
+      return ensureDerivedSchema(table);
     }
   }
 
-  // Framework-DERIVED tables (search-token tables beside encrypted columns) are synthesized
-  // from column config rather than declared in source, so the reflection registry never
-  // sees them (see EncryptionDerivedTableRegistry — a runtime-cycle-free, type-only import).
+  // Framework-DERIVED tables (search-token tables beside encrypted columns, the two tables of a
+  // property index) are synthesized from column config rather than declared in source, so the
+  // reflection registry never sees them (see EncryptionDerivedTableRegistry — a
+  // runtime-cycle-free, type-only import).
   const derivedTable = EncryptionDerivedTableRegistry.get(name);
   if (derivedTable) {
     return derivedTable;
@@ -31,19 +33,41 @@ export const tableByName = (name: string) => {
 };
 
 /**
+ * Every table the library makes from a declaration of a table declared in source: the
+ * search-token tables beside encrypted columns and the two tables of each property index. They
+ * are no part of `getTables()`, so code that must reach every table of a kind (an account's
+ * erasure of its scoped rows, for one) adds these to it.
+ *
+ * Each declared table is run through its derivations first, so the answer is whole in a process
+ * that has not used every table yet, whether or not that process ran the schema sync.
+ */
+export const getDerivedTables = (): Table<any>[] => {
+  for (const table of getTables()) {
+    ensureDerivedSchema(table);
+  }
+
+  return EncryptionDerivedTableRegistry.list();
+};
+
+/**
  * Table instances are constructed ad hoc all over consumer code, and the encryption-derived
  * physical schema (companion columns — see `EncryptedColumns.ensureSchema`) is injected
  * per-instance at the seams that use an instance. Name-based resolution is one of those
  * seams: statement generation and driver column-type lookups resolve the REGISTRY's
  * instance through here, which must carry the same derived columns as the instance the
- * caller handed the Db. Idempotent (marker-checked); a call-time require keeps the module
- * graph acyclic at load time.
+ * caller handed the Db. A property index's two tables are made and registered at the same
+ * place (`PropertyIndexSchema.ensureSchema`). Idempotent (marker-checked); a call-time require
+ * keeps the module graph acyclic at load time.
  */
-const ensureEncryptionSchema = (table: Table<any>): Table<any> => {
+const ensureDerivedSchema = (table: Table<any>): Table<any> => {
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const { EncryptedColumns } =
     require('./encryption/EncryptedColumns') as typeof import('./encryption/EncryptedColumns');
   new EncryptedColumns().ensureSchema(table);
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { PropertyIndexSchema } =
+    require('./propertyIndex/PropertyIndexSchema') as typeof import('./propertyIndex/PropertyIndexSchema');
+  new PropertyIndexSchema().ensureSchema(table);
   return table;
 };
 
@@ -524,6 +548,14 @@ export type ColumnOptions = {
     runAsSystem: boolean,
     record?: any
   ) => Promise<void>;
+  /**
+   * On a column that holds JSON: the library keeps an index table for the properties inside this
+   * column, in one transaction with every insert, update and delete of the row, so rows can be
+   * narrowed and ordered by a property that is no column. See {@link PropertyIndexDeclaration}
+   * for its members and for what a declarer has to know; `PropertyIndex.add` says which
+   * properties are indexed. A table that declares none is written exactly as before.
+   */
+  propertyIndex?: PropertyIndexDeclaration;
   ui?: {
     hidden?: boolean;
     /**
