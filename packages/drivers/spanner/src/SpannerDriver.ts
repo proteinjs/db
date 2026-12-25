@@ -414,6 +414,10 @@ export class SpannerDriver implements DbDriver {
       // GoogleSQL's table hint for the index a read names (QueryBuilder.forceIndex): the read goes
       // through that index and no other.
       forceIndexExpression: (indexName: string) => `@{FORCE_INDEX=${indexName}}`,
+      // GoogleSQL's statement hint for a read whose query inside asks to be matched by one read of
+      // each side (QueryBuilder.oneReadOfEachSide): a hash join reads each side once, where an apply
+      // join asks the query inside again for every row.
+      oneReadOfEachSideExpression: () => '@{JOIN_METHOD=HASH_JOIN}',
     });
 
     const startTime = process.hrtime.bigint();

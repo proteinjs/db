@@ -527,6 +527,21 @@ describe('the rebuild of a builder read from a text', () => {
     );
   });
 
+  it('a description whose query inside asks to be matched by one read of each side is not rebuilt: only the running code asks it', () => {
+    const asking = () =>
+      employees()
+        .select({ fields: ['id'] })
+        .condition({ field: 'department', operator: 'IN', value: openDepartments().oneReadOfEachSide() });
+
+    expect(() => QueryBuilder.rebuiltFrom(read(asking()), none)).toThrow(/no query was built/);
+    // The running code's own builders are written, with the driver's words at the statement's start.
+    expect(
+      asking().toSql({ dbName, useParams: true, oneReadOfEachSideExpression: () => '@{EACH_SIDE_ONCE}' }).sql
+    ).toBe(
+      '@{EACH_SIDE_ONCE} SELECT `id` FROM `test`.`Employee` WHERE `department` IN (SELECT `name` FROM `test`.`Department` WHERE `open` = ?);'
+    );
+  });
+
   it('a description that names a property of a column, in a condition or in a sort, is not rebuilt: it would be read as a part of the column itself', () => {
     const byAProperty = () =>
       employees().condition({ field: 'name', property: 'nickname', operator: '=', value: 'vee' });

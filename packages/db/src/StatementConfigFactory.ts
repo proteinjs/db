@@ -39,6 +39,7 @@ export class StatementConfigFactory {
         handleCaseSensitivity: config.handleCaseSensitivity,
         dateTruncExpression: config.dateTruncExpression,
         forceIndexExpression: config.forceIndexExpression,
+        oneReadOfEachSideExpression: config.oneReadOfEachSideExpression,
       }),
     };
   }

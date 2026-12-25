@@ -494,4 +494,35 @@ describe('QueryBuilder - Sub Query Support', () => {
     );
     expect(result.namedParams?.params).toEqual({ param0: 100, sq0_param0: 'Engineering' });
   });
+
+  test('A query inside a condition that asks to be matched by one read of each side: the statement around it says so once, at its own start, in its driver’s words; a driver with no such word writes the statement without it; and the asking query, written alone, says nothing', () => {
+    // A stand-in for a driver's own words: a text set before the statement.
+    const oneReadOfEachSideExpression = () => '@{EACH_SIDE_ONCE}';
+    const engineers = () =>
+      new QueryBuilder<Employee>(tableName)
+        .select({ fields: ['id'] })
+        .condition({ field: 'department', operator: '=', value: 'Engineering' });
+    const paidOver100 = (inside: QueryBuilder<Employee>) =>
+      new QueryBuilder<Employee>(tableName)
+        .condition({ field: 'salary', operator: '>', value: 100 })
+        .condition({ field: 'id', operator: 'IN', value: inside });
+    const theIds = "SELECT `id` FROM `Employee` WHERE `department` = 'Engineering'";
+    const theStatement = `SELECT * FROM \`Employee\` WHERE \`salary\` > 100 AND \`id\` IN (${theIds});`;
+
+    expect(paidOver100(engineers().oneReadOfEachSide()).toSql({ oneReadOfEachSideExpression }).sql).toBe(
+      `@{EACH_SIDE_ONCE} ${theStatement}`
+    );
+    // Two queries down, and asked twice: the outermost statement says it, once, and nothing inside it does.
+    const twoDown = paidOver100(
+      paidOver100(engineers().oneReadOfEachSide().oneReadOfEachSide()).select({ fields: ['id'] })
+    );
+    expect(twoDown.toSql({ oneReadOfEachSideExpression }).sql).toBe(
+      `@{EACH_SIDE_ONCE} SELECT * FROM \`Employee\` WHERE \`salary\` > 100 AND \`id\` IN (SELECT \`id\` FROM \`Employee\` WHERE \`salary\` > 100 AND \`id\` IN (${theIds}));`
+    );
+
+    // A driver with no word for it; a query inside that does not ask; the asking query written alone.
+    expect(paidOver100(engineers().oneReadOfEachSide()).toSql({}).sql).toBe(theStatement);
+    expect(paidOver100(engineers()).toSql({ oneReadOfEachSideExpression }).sql).toBe(theStatement);
+    expect(engineers().oneReadOfEachSide().toSql({ oneReadOfEachSideExpression }).sql).toBe(`${theIds};`);
+  });
 });

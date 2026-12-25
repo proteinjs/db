@@ -74,6 +74,13 @@ export type DbDriverQueryStatementConfig = ParameterizationConfig & {
    * name (`StatementConfig.forceIndexExpression`). A driver that gives none refuses such a read.
    */
   forceIndexExpression?: (indexName: string) => string;
+  /**
+   * Driver text for a read whose query inside asks to be matched by one read of each side
+   * (`QueryBuilder.oneReadOfEachSide`), written at the start of the read's statement
+   * (`StatementConfig.oneReadOfEachSideExpression`). A driver that gives none sends the statement
+   * without it.
+   */
+  oneReadOfEachSideExpression?: () => string;
 };
 
 export type DbDriverDmlStatementConfig = ParameterizationConfig & {

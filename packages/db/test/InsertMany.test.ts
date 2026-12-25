@@ -853,6 +853,7 @@ describe('a read by a property, by what is sent', () => {
         handleCaseSensitivity: (_tableName, columnName, caseSensitive) =>
           caseSensitive ? columnName : `LOWER(${columnName})`,
         forceIndexExpression: (indexName) => `@{FORCE_INDEX=${indexName}}`,
+        oneReadOfEachSideExpression: () => '@{JOIN_METHOD=HASH_JOIN}',
       });
       this.read.push(sql);
       this.bound.push(Object.values(namedParams?.params ?? {}));
@@ -1281,6 +1282,8 @@ describe('a read by a property, by what is sent', () => {
     expect(driver.bound[0]).toContainEqual(['pages', 'title', 'due']);
     const indexRows = driver.read[2];
     expect(indexRows).toContain(`FROM \`${FOLDER_INDEX}\`@{FORCE_INDEX=${FOLDER_INDEX}_down}`);
+    // a walk that is no walk of turns says nothing at its statement's start
+    expect(indexRows.startsWith('SELECT ')).toBe(true);
     // two queries inside, each through the index by the row: the second property's, and the group's with its OR
     const inside = indexRows.split(`(SELECT \`row_id\` FROM \`${FOLDER_INDEX}\`@{FORCE_INDEX=${FOLDER_INDEX}_row}`);
     expect(inside).toHaveLength(3);
@@ -1702,7 +1705,7 @@ describe('a read by a property, by what is sent', () => {
     expect(aRange.read).toEqual([]);
   });
 
-  test('given values of one property, then the order of another: one statement of the index table for each turn the window reaches, each with that turn’s value as a test by the row; a window the first value fills sends what any read sends', async () => {
+  test('given values of one property, then the order of another: one statement of the index table for each turn the window reaches, each with that turn’s value as a test that is read once, through the read index, the statement saying at its start that each side is read once, at a first screen and at a later window, and a test of a third property beside it read the same way; a window the first value fills sends what any read sends', async () => {
     const statusToo = { ...registered('standing'), id: 'property-2', property: 'status', property_type: 'text' };
     const ledgerRow = (id: string) => ({ id, form: 'letter', keeper: 'ada' });
     const byStatusThenPages = () =>
@@ -1726,10 +1729,44 @@ describe('a read by a property, by what is sent', () => {
 
     expect(first.map((row) => row.id)).toEqual(['row-9', 'row-7']);
     expect(filled.tablesRead()).toEqual([ledgerProperties, ledgerIndex, ledgerTable.name]);
-    // the walked property is the second key; the first key's value is a test by the row
-    expect(filled.read[1]).toContain(`(SELECT \`row_id\` FROM \`${ledgerIndex}\`@{FORCE_INDEX=${ledgerIndex}_row}`);
+    // the walked property is the second key; the first key's value is a test of the row's id
     expect(filled.bound[1]).toEqual(expect.arrayContaining(['pages', 'status', 'to do']));
     expect(filled.bound[1]).not.toContain('done');
+
+    // A later window of the same order, and a first screen with a test of a third property beside the turn's.
+    const titleToo = { ...registered('standing'), id: 'property-3', property: 'title', property_type: 'text' };
+    const later = new ScriptedReads();
+    later.answers = [[registered('standing'), statusToo]];
+    await asACaller(later, (db) =>
+      new CursorWindowPager<any>(
+        ledgerTable,
+        lettersOfTheLedger,
+        [
+          { field: 'facts', property: 'status', byValues: ['To Do', 'done'] },
+          { field: 'facts', property: 'pages', desc: true },
+        ],
+        { db }
+      ).loadWindow({ values: ['To Do', 7, 'row-7'] }, 2)
+    );
+    const titled = new ScriptedReads();
+    titled.answers = [[registered('standing'), statusToo, titleToo]];
+    await asACaller(titled, (db) =>
+      db.query(
+        ledgerTable,
+        byStatusThenPages().condition({ field: 'facts', property: 'title', operator: '=', value: 'A Title' })
+      )
+    );
+    // The turn's test reads its property's lines ONCE, through the read index, whose first columns its conditions are;
+    // and the statement says, in the first driver's words and at its start, that each side is read once. Never the
+    // one without the other: read through the read index and asked again for every index row, it reads them all each time.
+    const readOnce = `\`row_id\` IN (SELECT \`row_id\` FROM \`${ledgerIndex}\`@{FORCE_INDEX=${ledgerIndex}_down} WHERE \`keeper\` = @ AND \`kind\` = @ AND \`property\` = @ AND `;
+    for (const sent of [filled.read[1], later.read[1], titled.read[1]]) {
+      expect(sent.startsWith('@{JOIN_METHOD=HASH_JOIN} SELECT ')).toBe(true);
+      expect(worded(sent)).toContain(readOnce);
+      expect(sent).not.toContain(`@{FORCE_INDEX=${ledgerIndex}_row}`);
+    }
+    expect(worded(later.read[1])).toContain(`)${pastAValue('number_value', true)}`);
+    expect(worded(titled.read[1]).split(readOnce)).toHaveLength(3);
 
     const reached = new ScriptedReads();
     reached.answers = [
