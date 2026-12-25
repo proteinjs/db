@@ -733,6 +733,14 @@ describe('a query that comes through the service is a description of rows of the
       () => auth().canAccess('query', [asked, description]),
       `A query that is not one a builder writes cannot be run via the db service on table: ${asked.name}`
     );
+    // So is one that names a property of a column's JSON value, which only the running code names.
+    const byAProperty = read(
+      new QueryBuilder<Doc>(asked.name).condition({ field: 'title', property: 'heading', operator: '=', value: 't' })
+    );
+    expectDenied(
+      () => auth().canAccess('query', [asked, byAProperty]),
+      `A query that is not one a builder writes cannot be run via the db service on table: ${asked.name}`
+    );
   });
 
   it('an update’s or a delete’s query says which rows and nothing else; a read’s may say more', () => {

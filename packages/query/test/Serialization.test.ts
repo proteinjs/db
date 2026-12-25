@@ -550,4 +550,53 @@ describe('the rebuild of a builder read from a text', () => {
     expect(() => QueryBuilder.rebuiltFrom(read(byAProperty()), none)).toThrow(/names a property of a column/);
     expect(() => QueryBuilder.rebuiltFrom(read(sortedByAProperty()), none)).toThrow(/names a property of a column/);
   });
+
+  it('where the running code asks, a description that names a property of a column is rebuilt with it, in a condition, in a group and in a sort with given values: no statement is written from what is rebuilt, and a query inside it is rebuilt as before', () => {
+    const byAProperty = () =>
+      employees().condition({ field: 'name', property: 'nickname', operator: '=', value: 'vee' });
+    const byEitherProperty = () =>
+      employees().or([
+        { field: 'name', property: 'nickname', operator: '=', value: 'vee' },
+        { field: 'name', property: 'initials', operator: 'IN', value: ['v', 'b'] },
+      ]);
+    const sortedByGivenValues = () =>
+      employees().sort([{ field: 'name', property: 'nickname', byValues: ['vee', 'bee'] }]);
+    /** Every part a builder holds under its root, a group's own parts after the group. */
+    const parts = (qb: QueryBuilder<any>, under: string = qb.rootId): unknown[] => {
+      const held: unknown[] = [];
+      const ids: string[] = qb.graph.successors(under) || [];
+      for (const id of ids) {
+        held.push(qb.graph.node(id), ...parts(qb, id));
+      }
+      return held;
+    };
+
+    for (const described of [byAProperty, byEitherProperty, sortedByGivenValues]) {
+      const rebuilt = QueryBuilder.rebuiltFrom(read(described()), none, true);
+      // What the rebuild holds is what the described query's own builder holds, the property's name with it.
+      expect(parts(rebuilt)).toEqual(parts(described()));
+      expect(() => rebuilt.toSql({ dbName })).toThrow(/names the property '\w+' of 'name' in a (condition|sort)/);
+    }
+
+    // The same sort, read from a text written out once: what a text kept from an earlier day holds, letter for letter.
+    const writtenOut = String.raw`{
+  "__serializerId": "@proteinjs/db/QueryBuilderSerializer",
+  "tableName": "Employee",
+  "graph": {
+    "__serializerId": "@proteinjs/serializer/GraphSerializer",
+    "value": "{\"options\":{\"directed\":true,\"multigraph\":false,\"compound\":false},\"nodes\":[{\"v\":\"root\",\"value\":{\"@proteinjs/serializer/GraphSerializer_WrappedLabel\":true,\"payload\":\"{\\n  \\\"type\\\": \\\"ROOT\\\"\\n}\"}},{\"v\":\"node_0\",\"value\":{\"@proteinjs/serializer/GraphSerializer_WrappedLabel\":true,\"payload\":\"{\\n  \\\"type\\\": \\\"SORT\\\",\\n  \\\"criteria\\\": {\\n    \\\"field\\\": \\\"name\\\",\\n    \\\"property\\\": \\\"nickname\\\",\\n    \\\"byValues\\\": [\\n      \\\"vee\\\",\\n      \\\"bee\\\"\\n    ]\\n  }\\n}\"}}],\"edges\":[{\"v\":\"root\",\"w\":\"node_0\"}]}"
+  },
+  "idCounter": 1,
+  "rootId": "root",
+  "currentContextIds": []
+}`;
+    const fromTheText = QueryBuilder.rebuiltFrom<Employee>(Serializer.deserialize(writtenOut), none, true);
+    expect(fromTheText.getSortCriteria()).toEqual([{ field: 'name', property: 'nickname', byValues: ['vee', 'bee'] }]);
+    expect(() => fromTheText.toSql({ dbName })).toThrow(/names the property 'nickname' of 'name' in a sort/);
+
+    // A query inside a description is rebuilt as it always was, whoever asks.
+    const holdingOne = () =>
+      employees().condition({ field: 'id', operator: 'IN', value: byAProperty().select({ fields: ['id'] }) });
+    expect(() => QueryBuilder.rebuiltFrom(read(holdingOne()), none, true)).toThrow(/names a property of a column/);
+  });
 });
