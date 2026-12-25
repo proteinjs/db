@@ -351,6 +351,16 @@ describe('the Db builds its own builder from a builder read from a text', () => 
       () => held({ rootId: { value: 5 } }),
       () => withoutDirections(described()),
       () => held({ graph: { nodes: [], edges: [] } }),
+      // One that names a property of a column's JSON value, which only the running code names.
+      () =>
+        read(
+          new QueryBuilder<Note>(notes.name).condition({
+            field: 'title',
+            property: 'heading',
+            operator: '=',
+            value: 'a',
+          })
+        ),
     ];
     for (const description of descriptions) {
       await expect(db.query(notes, description())).rejects.toThrow('no query was built');

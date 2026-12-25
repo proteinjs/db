@@ -218,11 +218,17 @@ export class QueryBuilder<T = any> {
    * query of a table of its own, and whoever runs the whole asks that table about it. A query the
    * running code itself put inside a builder it was handed stays as it is.
    *
+   * A part that names a property of a column's JSON value ({@link PropertyCondition},
+   * {@link PropertySort}) is rebuilt with that name only where `allowProperties` is true: the running
+   * code says so for a description it kept itself. Left out, such a description is not rebuilt. A query
+   * inside a description is rebuilt without it, whoever asks.
+   *
    * Throws when the description is not one this class could have written.
    */
   static rebuiltFrom<T = any>(
     read: QueryBuilder<T>,
-    eachQueryWithin: (query: QueryBuilder<any>) => void
+    eachQueryWithin: (query: QueryBuilder<any>) => void,
+    allowProperties: boolean = false
   ): QueryBuilder<T> {
     const description: any = read;
     const graph: any = description?.graph;
@@ -249,7 +255,7 @@ export class QueryBuilder<T = any> {
           throw QueryBuilder.notAQuery('a part of it is held twice');
         }
 
-        const part = QueryBuilder.rebuiltPart(graph.node(partId), inAGroup, eachQueryWithin);
+        const part = QueryBuilder.rebuiltPart(graph.node(partId), inAGroup, eachQueryWithin, allowProperties);
         const rebuiltId = rebuilt.generateId();
         rebuiltOnce[partId] = true;
         rebuilt.graph.setNode(rebuiltId, part);
@@ -1138,7 +1144,8 @@ export class QueryBuilder<T = any> {
   private static rebuiltPart(
     description: any,
     inAGroup: boolean,
-    eachQueryWithin: (query: QueryBuilder<any>) => void
+    eachQueryWithin: (query: QueryBuilder<any>) => void,
+    allowProperties: boolean
   ): { type: string; [field: string]: any } {
     const own = (holder: any, field: string): unknown =>
       holder !== null && typeof holder === 'object' && Object.prototype.hasOwnProperty.call(holder, field)
@@ -1172,7 +1179,8 @@ export class QueryBuilder<T = any> {
 
     switch (type) {
       case 'CONDITION': {
-        if (own(description, 'property') !== undefined) {
+        const property = own(description, 'property');
+        if (property !== undefined && !allowProperties) {
           throw QueryBuilder.notAQuery(
             'a condition of it names a property of a column, which only the running code names'
           );
@@ -1184,6 +1192,9 @@ export class QueryBuilder<T = any> {
           caseSensitive: own(description, 'caseSensitive') === true,
           type: 'CONDITION',
         };
+        if (property !== undefined) {
+          condition.property = text(property, `a condition's property`);
+        }
         if (own(description, 'empty') === true) {
           condition.empty = true;
         }
@@ -1228,10 +1239,14 @@ export class QueryBuilder<T = any> {
         };
       case 'SORT': {
         const sort = own(description, 'criteria');
-        if (own(sort, 'property') !== undefined) {
+        const property = own(sort, 'property');
+        if (property !== undefined && !allowProperties) {
           throw QueryBuilder.notAQuery('a sort of it names a property of a column, which only the running code names');
         }
         const criteria: { [field: string]: any } = { field: text(own(sort, 'field'), `a sort's field`) };
+        if (property !== undefined) {
+          criteria.property = text(property, `a sort's property`);
+        }
         const desc = own(sort, 'desc');
         if (desc !== undefined) {
           criteria.desc = !!desc;
