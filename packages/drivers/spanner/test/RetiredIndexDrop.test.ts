@@ -250,4 +250,28 @@ describe('an index declared with a column stored newest first', () => {
       `SELECT * FROM \`${VISITS}\`@{FORCE_INDEX=${NEWEST}} ORDER BY \`seen_at\` DESC;`,
     ]);
   }, 60000);
+
+  test('a read whose query inside asks to be matched by one read of each side is sent with the join said in Spanner’s own words, at the statement’s start, and the database answers it', async () => {
+    await tableManager.loadTable(visitTable());
+    const db = new Db<Visit>(spannerDriver, () => visitTable(), new TransactionContext(), true);
+    const database = (spannerDriver as unknown as { getSpannerDb(): Database }).getSpannerDb();
+    const sent = jest.spyOn(database, 'run');
+    const theNewest = new QueryBuilder<Visit>(VISITS)
+      .select({ fields: ['id'] })
+      .forceIndex(NEWEST)
+      .oneReadOfEachSide();
+
+    const rows = await db.query(
+      visitTable(),
+      new QueryBuilder<Visit>(VISITS).condition({ field: 'id', operator: 'IN', value: theNewest })
+    );
+
+    expect(rows).toEqual([]);
+    const statementsSent = (sent.mock.calls as unknown[][]).map(([query]) =>
+      typeof query === 'string' ? query : (query as { sql: string }).sql
+    );
+    expect(statementsSent.filter((sql) => sql.includes(VISITS))).toEqual([
+      `@{JOIN_METHOD=HASH_JOIN} SELECT * FROM \`${VISITS}\` WHERE \`id\` IN (SELECT \`id\` FROM \`${VISITS}\`@{FORCE_INDEX=${NEWEST}});`,
+    ]);
+  }, 60000);
 });

@@ -47,6 +47,13 @@ export interface StatementConfig extends ParameterizationConfig {
    * and a read that names one is refused at statement generation.
    */
   forceIndexExpression?: (indexName: string) => string;
+  /**
+   * The driver's text for a read whose query inside asks to be matched by one read of each side
+   * (`QueryBuilder.oneReadOfEachSide`), set at the start of the read's statement — e.g. a statement
+   * hint that names the join. Optional: a driver without it has no word for it, and the statement is
+   * written without it.
+   */
+  oneReadOfEachSideExpression?: () => string;
 }
 
 interface Column {
@@ -290,7 +297,8 @@ export class StatementParamManager {
       }
 
       // Generate SQL for the subquery
-      const subQuery = value.toSql(this.config);
+      // What a statement says at its own start is said by the statement around this query, never inside it.
+      const subQuery = value.toSql({ ...this.config, oneReadOfEachSideExpression: undefined });
       if (this.config.useParams) {
         if (this.config.useNamedParams && subQuery.namedParams) {
           // Namespace subquery param names to avoid collisions and update SQL accordingly

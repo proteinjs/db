@@ -1127,9 +1127,19 @@ export class PropertyIndexRead {
 
   /**
    * A test of a property by the row, as a query of the index table that answers the ids of the
-   * rows that pass it: the statement keeps an index row where its row's id is among them. It is
-   * read through the index by the row, and it carries, itself, the values that lead the statement
-   * (after the rule's query is answered, never a query) and the kind.
+   * rows that pass it: the statement keeps an index row where its row's id is among them. It
+   * carries, itself, the values that lead the statement (after the rule's query is answered,
+   * never a query) and the kind.
+   *
+   * HOW IT IS READ is said here, in one expression, and nowhere else:
+   * - in a walk of turns of another property ({@link testsAreReadOnce}), ONCE: through the read
+   *   index, whose first columns are this query's own conditions (the leading values, the kind,
+   *   the property, the flag, the value), and the query says of itself that it is matched by one
+   *   read of each side. The statement that holds it then says so in its driver's own words
+   *   (`QueryBuilder.oneReadOfEachSide`). The two never part: read through the read index and
+   *   asked again for every index row of the statement, it would read its whole range each time;
+   * - in every other walk, by the row: through the index by the row, sought once for each index
+   *   row of the statement.
    *
    * @param test what an index row of the tested property holds: conditions that stand together
    */
@@ -1150,7 +1160,19 @@ export class PropertyIndexRead {
     }
     inner.condition({ field: 'kind', operator: '=', value: plan.kind });
     test.forEach((part) => this.add(inner, part));
-    return inner.forceIndex(plan.shape.rowIndex);
+    return this.testsAreReadOnce(plan)
+      ? inner.forceIndex(plan.shape.readIndexes.down).oneReadOfEachSide()
+      : inner.forceIndex(plan.shape.rowIndex);
+  }
+
+  /**
+   * Whether a plan's tests by the row are each read once ({@link testedByTheRow}): in a walk of
+   * turns of another property, where a turn's test is asked of every index row the statement
+   * reads. It is said of the plan, so that every test inside one statement is read the same way:
+   * what a statement says at its start holds for each query inside it.
+   */
+  private testsAreReadOnce(plan: Plan): boolean {
+    return plan.turns !== undefined && plan.turns.property !== plan.property;
   }
 
   /**

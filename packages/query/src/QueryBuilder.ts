@@ -718,6 +718,50 @@ export class QueryBuilder<T = any> {
     return this;
   }
 
+  /**
+   * Says of this query, where it stands inside a condition of another (`field IN (this query)`),
+   * that the match is answered by ONE READ OF EACH SIDE: this query is read once, the rows of the
+   * query around it are read once, and the two are matched. Left unsaid, a database may ask this
+   * query again for every row of the other.
+   *
+   * It is a word to the database about how, and changes no row a statement answers. The read's
+   * statement around this query says it at its own start, once, in its driver's own words
+   * (`StatementConfig.oneReadOfEachSideExpression`), and it then holds for every query inside that
+   * statement. A driver that gives no such function writes the statement without it. So a query
+   * says it where each side is reached through an index of its own: each side is then read whole.
+   * Said of a query that stands inside no other, it writes nothing.
+   *
+   * Only the running code says it: a builder read from a text that holds it is not rebuilt
+   * ({@link rebuiltFrom}).
+   */
+  oneReadOfEachSide(): this {
+    if (!QueryBuilder.saysOneReadOfEachSide(this)) {
+      const id = this.generateId();
+      this.graph.setNode(id, { type: 'ONE_READ_OF_EACH_SIDE' });
+      this.graph.setEdge(this.rootId, id);
+    }
+    return this;
+  }
+
+  /** Whether a builder itself says that it is matched by one read of each side ({@link oneReadOfEachSide}). */
+  private static saysOneReadOfEachSide(qb: QueryBuilder<any>): boolean {
+    return ((qb.graph.successors(qb.rootId) || []) as string[]).some(
+      (id) => (qb.graph.node(id) as { type?: unknown } | undefined)?.type === 'ONE_READ_OF_EACH_SIDE'
+    );
+  }
+
+  /** Whether a query inside a builder, at any depth, says that it is matched by one read of each side. */
+  private static holdsAQueryOfOneRead(qb: QueryBuilder<any>): boolean {
+    return (qb.graph.nodes() as string[]).some((id) => {
+      const value = (qb.graph.node(id) as { type?: unknown; value?: unknown } | undefined)?.value;
+      return (
+        isInstanceOf(value, QueryBuilder) &&
+        (QueryBuilder.saysOneReadOfEachSide(value as QueryBuilder<any>) ||
+          QueryBuilder.holdsAQueryOfOneRead(value as QueryBuilder<any>))
+      );
+    });
+  }
+
   sort(sortCriteria: Array<SortCriteria<T> | PropertySort<T>>): this {
     sortCriteria.forEach((criteria) => {
       const id = this.generateId();
@@ -957,7 +1001,12 @@ export class QueryBuilder<T = any> {
     rootChildren.map(processNode).filter((part) => part.length > 0);
     // order dependent for parameter value sequencing in paramManager.params
 
-    let sql = 'SELECT ';
+    // A query inside this one asks for one read of each side: the statement says so at its start, in its driver's own words.
+    const oneReadOfEachSide =
+      config.oneReadOfEachSideExpression && QueryBuilder.holdsAQueryOfOneRead(this)
+        ? `${config.oneReadOfEachSideExpression()} `
+        : '';
+    let sql = `${oneReadOfEachSide}SELECT `;
     // Plain fields, time-bucket expressions, and aggregates COMPOSE in one select list —
     // `SELECT model, SUM(tokens) as t ... GROUP BY model` is the grouped-aggregation shape.
     // (Previously select fields silently DROPPED any aggregates; nothing depended on that.)
