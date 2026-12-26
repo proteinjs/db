@@ -3,6 +3,17 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+# [1.12.0](https://github.com/proteinjs/db/compare/@proteinjs/db-query@1.11.2...@proteinjs/db-query@1.12.0) (2026-12-26)
+
+
+### Features
+
+* **db-query:** a not-in of a query is written as "no row exists" ([3f1048a](https://github.com/proteinjs/db/commit/3f1048a2623e44b831f2594d2aa3f11f69d2b24f))
+
+
+
+
+
 ## [1.11.2](https://github.com/proteinjs/db/compare/@proteinjs/db-query@1.11.1...@proteinjs/db-query@1.11.2) (2026-12-12)
 
 

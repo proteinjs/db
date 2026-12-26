@@ -3,6 +3,14 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [1.21.30](https://github.com/proteinjs/db/compare/@proteinjs/db-ui@1.21.29...@proteinjs/db-ui@1.21.30) (2026-12-26)
+
+**Note:** Version bump only for package @proteinjs/db-ui
+
+
+
+
+
 ## [1.21.29](https://github.com/proteinjs/db/compare/@proteinjs/db-ui@1.21.28...@proteinjs/db-ui@1.21.29) (2026-12-20)
 
 
