@@ -446,7 +446,8 @@ export class QueryBuilder<T = any> {
   /**
    * Adds a question in two steps ({@link CaseWhen}): `CASE WHEN when THEN then ELSE TRUE END`, or
    * `ELSE FALSE`. It stands among a builder's conditions as one of them, and a group handed this
-   * builder takes it up as it takes up a condition.
+   * builder takes it up as it takes up a condition. A step holds no NOT IN of a query, at any depth of
+   * its groups: no statement is written from a question that holds one.
    *
    * @param test the two steps, each a condition or a group, and what a row is where the first does not hold
    * @param parentId the id of the group it joins; under the root when left out
@@ -918,6 +919,13 @@ export class QueryBuilder<T = any> {
           return combinedConditions ? `(${combinedConditions})` : '';
         }
         case 'CASE_WHEN': {
+          // A not-in of a query names its row by the table's second name, which a statement gives for a not-in among
+          // the builder's conditions and groups alone (secondNameOfItsTable): inside a step it would name nothing.
+          if (this.holdsANotInOfAQuery(nodeId)) {
+            throw new Error(
+              `QueryBuilder: a NOT IN of a query stands among a query's conditions and groups, never inside a question in two steps — no statement was written`
+            );
+          }
           const [when, then] = ((this.graph.successors(nodeId) || []) as string[]).map(processNode);
           if (!when || !then) {
             throw new Error(

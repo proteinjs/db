@@ -525,4 +525,42 @@ describe('QueryBuilder - Sub Query Support', () => {
     expect(paidOver100(engineers()).toSql({ oneReadOfEachSideExpression }).sql).toBe(theStatement);
     expect(engineers().oneReadOfEachSide().toSql({ oneReadOfEachSideExpression }).sql).toBe(`${theIds};`);
   });
+
+  test('A not-in of a query inside a step of a question in two steps is refused and no statement is written; beside the question it is written as before', () => {
+    const holdsNoBadge = () => ({
+      field: 'id' as const,
+      operator: 'NOT IN' as const,
+      value: new QueryBuilder<Badge>('Badge').select({ fields: ['employee'] }),
+    });
+    const anEngineer = { field: 'department' as const, operator: '=' as const, value: 'Engineering' };
+    const employees = () => new QueryBuilder<Employee>(tableName);
+    // In the second step, in the first step, and inside a group that is a step.
+    const questions = [
+      () => employees().caseWhen({ when: anEngineer, then: holdsNoBadge(), otherwise: true }),
+      () => employees().caseWhen({ when: holdsNoBadge(), then: anEngineer, otherwise: false }),
+      () =>
+        employees().caseWhen({
+          when: anEngineer,
+          then: { operator: 'OR', children: [{ field: 'salary', operator: '>', value: 50000 }, holdsNoBadge()] },
+          otherwise: true,
+        }),
+    ];
+    for (const question of questions) {
+      // A read's statement, and the conditions alone as an update and a delete write them.
+      expect(() => question().toSql({ dbName })).toThrow(
+        /a NOT IN of a query .* never inside a question in two steps .* no statement was written$/
+      );
+      expect(() => question().toWhereClause({ dbName })).toThrow(
+        /a NOT IN of a query .* never inside a question in two steps .* no statement was written$/
+      );
+    }
+
+    // Among the query's own conditions, beside a question in two steps, the not-in is written with the second name.
+    const beside = employees()
+      .caseWhen({ when: anEngineer, then: { field: 'salary', operator: '>', value: 50000 }, otherwise: true })
+      .condition(holdsNoBadge());
+    expect(beside.toSql({ dbName }).sql).toBe(
+      "SELECT * FROM `test`.`Employee` AS t0 WHERE CASE WHEN `department` = 'Engineering' THEN `salary` > 50000 ELSE TRUE END AND NOT EXISTS (SELECT 1 FROM `test`.`Badge` WHERE `employee` = t0.`id`);"
+    );
+  });
 });
