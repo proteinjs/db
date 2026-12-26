@@ -3,6 +3,28 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+# [1.13.0](https://github.com/proteinjs/db/compare/@proteinjs/db-query@1.12.0...@proteinjs/db-query@1.13.0) (2026-12-26)
+
+
+### Features
+
+* **db-query:** a condition and a sort name a property of a column's JSON value ([e6a0007](https://github.com/proteinjs/db/commit/e6a00071799d5f26710bb9b7b771381d1945b1fc))
+* **db-query:** a condition is written in a standing condition's place ([924472e](https://github.com/proteinjs/db/commit/924472e6e840884735294cc1ace3b2d8d2b17c38))
+* **db-query:** a condition under the root is taken out with its open place ([bb04928](https://github.com/proteinjs/db/commit/bb049288e99e8a40453c3efce4314ddfa48519e6))
+* **db-query:** a not-in of a query inside a question in two steps is refused ([71810e8](https://github.com/proteinjs/db/commit/71810e8ed02236b1b144f8f7da09b57e07ec305e))
+* **db-query:** a read names the index it reads through ([0a7ee0a](https://github.com/proteinjs/db/commit/0a7ee0aab8e1f08b27c1742057037de374c37c5e))
+* **db-query:** a sort by a property carries the place a later window goes on from ([a982e48](https://github.com/proteinjs/db/commit/a982e485f05a1c86e4c49546fa51a8b69b0e12da))
+* **db:** a fill's window and a removal's name the table's own index of the kind ([9a1e6bf](https://github.com/proteinjs/db/commit/9a1e6bfe73c14b4febf66430b09e016434c6f133))
+* **db:** a later window by a property starts its read by one condition and asks one question ([26e007c](https://github.com/proteinjs/db/commit/26e007cad2d7a36061a668e13cb04be43e303440))
+* **db:** a turn's test is read once through the read index, and its statement says so ([12845f5](https://github.com/proteinjs/db/commit/12845f53cfc0c327459d35a2d44c74660bbfdb8a))
+* **db:** an index may say which of its columns it stores largest first ([1162f99](https://github.com/proteinjs/db/commit/1162f99090d092b4e1de0d9320b76b595a4f8c60))
+* **db:** the index names are forceIndex and getExistingIndexes ([f7d40a3](https://github.com/proteinjs/db/commit/f7d40a33f6fb9324421046257618f75e8db383be))
+* **query:** the rebuild of a builder read from a text keeps a property's name where the running code asks ([19a4c12](https://github.com/proteinjs/db/commit/19a4c1226692f242e07af73ea6da6123e88c1aa5))
+
+
+
+
+
 # [1.12.0](https://github.com/proteinjs/db/compare/@proteinjs/db-query@1.11.2...@proteinjs/db-query@1.12.0) (2026-12-26)
 
 

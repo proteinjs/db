@@ -3,6 +3,17 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+# [1.17.0](https://github.com/proteinjs/db/compare/@proteinjs/db-driver-knex@1.16.23...@proteinjs/db-driver-knex@1.17.0) (2026-12-26)
+
+
+### Features
+
+* **db:** a driver's package says at its own setup that it keeps property indexes ([43bd690](https://github.com/proteinjs/db/commit/43bd69044dcf92a565ee96f17b0ebbb78d900242))
+
+
+
+
+
 ## [1.16.23](https://github.com/proteinjs/db/compare/@proteinjs/db-driver-knex@1.16.22...@proteinjs/db-driver-knex@1.16.23) (2026-12-26)
 
 **Note:** Version bump only for package @proteinjs/db-driver-knex

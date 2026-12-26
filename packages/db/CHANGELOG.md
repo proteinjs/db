@@ -3,6 +3,35 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+# [1.66.0](https://github.com/proteinjs/db/compare/@proteinjs/db@1.65.0...@proteinjs/db@1.66.0) (2026-12-26)
+
+
+### Features
+
+* **db-query:** a read names the index it reads through ([0a7ee0a](https://github.com/proteinjs/db/commit/0a7ee0aab8e1f08b27c1742057037de374c37c5e))
+* **db:** a column that holds JSON may declare a property index, and the schema sync makes its two tables ([fcad155](https://github.com/proteinjs/db/commit/fcad155aa766c84521816def002ce97cd506c5d5))
+* **db:** a driver's package says at its own setup that it keeps property indexes ([43bd690](https://github.com/proteinjs/db/commit/43bd69044dcf92a565ee96f17b0ebbb78d900242))
+* **db:** a fill's window and a removal's name the table's own index of the kind ([9a1e6bf](https://github.com/proteinjs/db/commit/9a1e6bfe73c14b4febf66430b09e016434c6f133))
+* **db:** a later window by a property starts its read by one condition and asks one question ([26e007c](https://github.com/proteinjs/db/commit/26e007cad2d7a36061a668e13cb04be43e303440))
+* **db:** a property index declares its read indexes, and leaves to the kind what the kind forces ([9335baa](https://github.com/proteinjs/db/commit/9335baab46ded0225f990f27a9c720dd708d38ea))
+* **db:** a property is added to a property index, filled for the rows that stand, and removed ([4a4cbb9](https://github.com/proteinjs/db/commit/4a4cbb9ac10b5703b84f499ed039630e5822200f))
+* **db:** a property is indexed for its kind as a whole ([7833202](https://github.com/proteinjs/db/commit/7833202fc091e4431cd691b62cd654ca8539f8f9))
+* **db:** a query that a table's rule adds is asked first for a read by a property ([58b5384](https://github.com/proteinjs/db/commit/58b5384129806ce1fe929f73851fa3c9a3cd22e2))
+* **db:** a read by several properties of a column's JSON value, and by groups of OR ([7d8ee61](https://github.com/proteinjs/db/commit/7d8ee61b86d532777705e21f8cee9ea271f81d3e))
+* **db:** a read of rows by a property of a column's JSON value ([577d0b3](https://github.com/proteinjs/db/commit/577d0b3efd8054b568298aace765e1ab8488d8c2))
+* **db:** a row of a table that declares a property index and its index rows are one commit ([3e6178a](https://github.com/proteinjs/db/commit/3e6178ae864fddf60519c5eb303c5aabea312e57))
+* **db:** a turn's test is read once through the read index, and its statement says so ([12845f5](https://github.com/proteinjs/db/commit/12845f53cfc0c327459d35a2d44c74660bbfdb8a))
+* **db:** an index may say which of its columns it stores largest first ([1162f99](https://github.com/proteinjs/db/commit/1162f99090d092b4e1de0d9320b76b595a4f8c60))
+* **db:** ordered ranges of a property are merged, and given values are taken in turn ([28da60e](https://github.com/proteinjs/db/commit/28da60e44d3c7cc5ae6663b125340e703d1bb699))
+* **db:** the cursor-window pager pages a sort by a property, in the property index's own order ([85f9bad](https://github.com/proteinjs/db/commit/85f9bad6df0174b1862b340a388dd69556449c0c))
+* **db:** the index names are forceIndex and getExistingIndexes ([f7d40a3](https://github.com/proteinjs/db/commit/f7d40a33f6fb9324421046257618f75e8db383be))
+* **db:** the statements of one read by a property see the database at one moment ([0e12feb](https://github.com/proteinjs/db/commit/0e12feb2198a8d10970571023ae1775c6fbbfcb6))
+* **query:** the rebuild of a builder read from a text keeps a property's name where the running code asks ([19a4c12](https://github.com/proteinjs/db/commit/19a4c1226692f242e07af73ea6da6123e88c1aa5))
+
+
+
+
+
 # [1.65.0](https://github.com/proteinjs/db/compare/@proteinjs/db@1.64.2...@proteinjs/db@1.65.0) (2026-12-26)
 
 
